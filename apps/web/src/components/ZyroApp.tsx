@@ -248,7 +248,14 @@ export function ZyroApp() {
               const epoch = m.groupEpoch || 1;
               const senderKey = await ensureGroupSenderKey(convId, epoch, m.senderDeviceId);
               if (senderKey) {
-                entries[m.id] = await decryptWithGroupSenderKey(m.ciphertext, m.iv, senderKey);
+                entries[m.id] = await decryptWithGroupSenderKey(m.ciphertext, m.iv, senderKey, {
+                  conversationId: convId,
+                  senderDeviceId: m.senderDeviceId || 'unknown-device',
+                  groupEpoch: epoch,
+                  clientMessageId: m.clientMessageId || m.id,
+                  protocol: m.protocol || GROUP_E2EE_PROTOCOL,
+                  envelopeVersion: m.envelopeVersion || 2,
+                });
               } else {
                 entries[m.id] = '[Encrypted group message — awaiting epoch sender key]';
               }
@@ -418,20 +425,32 @@ export function ZyroApp() {
     return () => clearTimeout(id);
   }, [userSearchQ]);
 
-  async function encryptForActiveConversation(plaintext: string): Promise<{
+  async function encryptForActiveConversation(
+    plaintext: string,
+    clientMessageId: string,
+  ): Promise<{
     ciphertext: string;
     iv: string;
     protocol: string;
     groupEpoch?: number;
+    envelopeVersion?: number;
   }> {
     if (!activeConvId) throw new Error('No active conversation.');
     if (activeConv?.type === 'GROUP' || activeConv?.type === 'COMMUNITY_ANNOUNCEMENT') {
       const epoch = activeConv.groupEpoch || 1;
+      const myDeviceId = typeof window !== 'undefined' ? localStorage.getItem('zyro_device_id') || 'unknown-device' : 'unknown-device';
       const senderKey = await ensureGroupSenderKey(activeConvId, epoch);
       if (!senderKey) {
         throw new Error('Could not establish group sender key for authorized member devices.');
       }
-      const res = await encryptWithGroupSenderKey(plaintext, senderKey);
+      const res = await encryptWithGroupSenderKey(plaintext, senderKey, {
+        conversationId: activeConvId,
+        senderDeviceId: myDeviceId,
+        groupEpoch: epoch,
+        clientMessageId,
+        protocol: GROUP_E2EE_PROTOCOL,
+        envelopeVersion: 2,
+      });
       return { ...res, groupEpoch: epoch };
     }
     return encryptMessage(plaintext, activeConvId, peerPubKey);
@@ -442,7 +461,8 @@ export function ZyroApp() {
     if (!composer.trim() || !activeConvId) return;
 
     const plaintext = composer.trim();
-    const { ciphertext, iv, protocol, groupEpoch } = await encryptForActiveConversation(plaintext);
+    const clientMessageId = editingMsg?.clientMessageId || crypto.randomUUID();
+    const { ciphertext, iv, protocol, groupEpoch, envelopeVersion } = await encryptForActiveConversation(plaintext, clientMessageId);
 
     if (editingMsg) {
       const updated = await apiFetch(`/conversations/messages/${editingMsg.id}`, {
@@ -457,14 +477,13 @@ export function ZyroApp() {
       return;
     }
 
-    const clientMessageId = crypto.randomUUID();
     const payload = {
       conversationId: activeConvId,
       clientMessageId,
       ciphertext,
       iv,
       protocol,
-      envelopeVersion: 2,
+      envelopeVersion: envelopeVersion ?? 2,
       ...(groupEpoch ? { groupEpoch } : {}),
       type: 'TEXT',
       replyToMessageId: replyTo?.id,
@@ -536,15 +555,16 @@ export function ZyroApp() {
       });
     }
 
+    const fileClientMessageId = crypto.randomUUID();
     const desc = `📎 Encrypted attachment: ${rec.fileName} (${(rec.sizeBytes / 1024).toFixed(1)} KB)`;
-    const { ciphertext, iv, protocol, groupEpoch } = await encryptForActiveConversation(desc);
+    const { ciphertext, iv, protocol, groupEpoch, envelopeVersion } = await encryptForActiveConversation(desc, fileClientMessageId);
     socketRef.current?.emit('message:send', {
       conversationId: activeConvId,
-      clientMessageId: crypto.randomUUID(),
+      clientMessageId: fileClientMessageId,
       ciphertext,
       iv,
       protocol,
-      envelopeVersion: 2,
+      envelopeVersion: envelopeVersion ?? 2,
       ...(groupEpoch ? { groupEpoch } : {}),
       type: file.type.startsWith('image/') ? 'IMAGE' : file.type.startsWith('video/') ? 'VIDEO' : 'DOCUMENT',
     });

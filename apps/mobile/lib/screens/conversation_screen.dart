@@ -1,13 +1,18 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
 import '../services/api_client.dart';
 import '../services/native_crypto.dart';
 import '../services/secure_store.dart';
 
-/// V2.2 Encrypted Conversation View for Private & Group Chats.
-/// Decrypts and renders actual plaintext using the native platform crypto bridge
-/// (`com.zyro.connect/native_crypto`: Android JCA / iOS CryptoKit) backed by
-/// Keystore/Keychain storage. Never displays raw ciphertext envelopes as normal messages.
+/// V2.3 Hardened Encrypted Conversation View (Private & Group Chats).
+/// - Uses canonical V2.3 group message AAD (`zyro-group-msg-aad-v1`).
+/// - Distinguishes transient network/5xx/429 failures from permanent API rejections.
+/// - Preserves composer contents untouched on permanent rejections or storage failures.
+/// - Validates server ACKs (id, clientMessageId, conversationId).
+/// - Deduplicates in-flight submissions and stops retrying stale-epoch messages automatically.
 class ConversationScreen extends StatefulWidget {
   final ZyroApiClient api;
   final Map<String, dynamic> conversation;
@@ -29,6 +34,7 @@ class _ConversationScreenState extends State<ConversationScreen> {
   late final ZyroNativeCrypto _crypto = ZyroNativeCrypto(_store);
   final TextEditingController _composer = TextEditingController();
   final TextEditingController _searchCtrl = TextEditingController();
+  final Set<String> _inFlightClientIds = <String>{};
 
   List<Map<String, dynamic>> _messages = [];
   Map<String, String> _decryptedText = {};
@@ -88,7 +94,11 @@ class _ConversationScreenState extends State<ConversationScreen> {
 
   Future<void> _initAndLoad() async {
     final info = await _crypto.platformInfo();
-    if (mounted) setState(() => _cryptoBackend = info);
+    final caps = await _crypto.getSecurityCapabilities();
+    final level = caps['masterKeySecurityLevel'] ?? 'UNKNOWN';
+    if (mounted) {
+      setState(() => _cryptoBackend = '$info [keySecurity=$level]');
+    }
     await _ensurePeerKeyTofu();
     await _loadMessagesAndOutbox();
     try {
@@ -100,9 +110,13 @@ class _ConversationScreenState extends State<ConversationScreen> {
     if (_isGroup) return;
     final peer = _peerDevice;
     if (peer == null) return;
-    final changed = await _crypto.checkAndRecordPeerFingerprint(peer.deviceId, peer.identityKeyPub);
-    if (mounted && changed) {
-      setState(() => _peerKeyChanged = true);
+    try {
+      final changed = await _crypto.checkAndRecordPeerFingerprint(peer.deviceId, peer.identityKeyPub);
+      if (mounted && changed) {
+        setState(() => _peerKeyChanged = true);
+      }
+    } on SecureStorageException catch (e) {
+      if (mounted) setState(() => _error = 'Secure storage error verifying peer key: ${e.message}');
     }
   }
 
@@ -115,7 +129,6 @@ class _ConversationScreenState extends State<ConversationScreen> {
       final rawMsgs = await widget.api.getMessages(_convId);
       final msgs = rawMsgs.cast<Map<String, dynamic>>();
 
-      // Fetch group sender-key envelopes for the active epoch and unwrap into Keystore/Keychain
       if (_isGroup) {
         try {
           final envelopes = await widget.api.getGroupKeys(_convId, _groupEpoch);
@@ -133,8 +146,10 @@ class _ConversationScreenState extends State<ConversationScreen> {
               );
             }
           }
-        } catch (_) {
-          // Reported per-message if decryption key is unavailable
+        } catch (e) {
+          if (e is SecureStorageException && mounted) {
+            setState(() => _error = 'Secure storage failure caching group key: ${e.message}');
+          }
         }
       }
 
@@ -157,6 +172,8 @@ class _ConversationScreenState extends State<ConversationScreen> {
           if (_isGroup || proto == groupE2eeProtocol) {
             final epoch = (m['groupEpoch'] as num?)?.toInt() ?? _groupEpoch;
             final senderDev = (m['senderDeviceId'] ?? '').toString();
+            final clientMsgId = (m['clientMessageId'] ?? id).toString();
+            final envVer = (m['envelopeVersion'] as num?)?.toInt() ?? 2;
             final sk = await _crypto.getStoredSenderKeyBase64(_convId, epoch, senderDev);
             if (sk == null) {
               decrypted[id] = '[Decryption unavailable — missing sender key for epoch $epoch]';
@@ -165,6 +182,13 @@ class _ConversationScreenState extends State<ConversationScreen> {
                 ciphertext: ct,
                 iv: iv,
                 senderKeyBase64: sk,
+                conversationId: _convId,
+                senderDeviceId: senderDev,
+                epoch: epoch,
+                clientMessageId: clientMsgId,
+                protocol: proto.isEmpty ? groupE2eeProtocol : proto,
+                envelopeVersion: envVer,
+                allowLegacyV20NoAad: false,
               );
             }
           } else {
@@ -177,12 +201,17 @@ class _ConversationScreenState extends State<ConversationScreen> {
             );
           }
         } catch (e) {
-          decrypted[id] = '[Unable to decrypt: ${e.toString()}]';
+          decrypted[id] = '[Unable to decrypt / authentication failed: $e]';
         }
       }
 
-      final allOutbox = await _store.loadOutbox();
-      final convOutbox = allOutbox.where((o) => o['conversationId'] == _convId).toList();
+      List<Map<String, dynamic>> convOutbox = [];
+      try {
+        final allOutbox = await _store.loadOutbox();
+        convOutbox = allOutbox.where((o) => o['conversationId'] == _convId).toList();
+      } on SecureStorageException catch (e) {
+        if (mounted) setState(() => _error = 'Outbox integrity/storage error: ${e.message}');
+      }
 
       if (mounted) {
         setState(() {
@@ -200,15 +229,24 @@ class _ConversationScreenState extends State<ConversationScreen> {
 
   String _makeClientMessageId() => 'mob_${DateTime.now().microsecondsSinceEpoch}_${_messages.length}';
 
+  bool _isTransientError(Object e) {
+    if (e is ZyroApiException) return e.isTransient;
+    return e is SocketException || e is TimeoutException || e is http.ClientException;
+  }
+
   Future<void> _sendMessage() async {
     final text = _composer.text.trim();
     if (text.isEmpty || _sending) return;
+
+    final clientMessageId = _makeClientMessageId();
+    if (_inFlightClientIds.contains(clientMessageId)) return;
+
     setState(() {
       _sending = true;
       _error = null;
     });
+    _inFlightClientIds.add(clientMessageId);
 
-    final clientMessageId = _makeClientMessageId();
     EncryptedEnvelope env;
     try {
       if (_isGroup) {
@@ -232,7 +270,10 @@ class _ConversationScreenState extends State<ConversationScreen> {
         env = await _crypto.encryptGroupMessage(
           plaintext: text,
           senderKeyBase64: senderKey,
+          conversationId: _convId,
+          senderDeviceId: myDev,
           epoch: _groupEpoch,
+          clientMessageId: clientMessageId,
         );
       } else {
         final peer = _peerDevice;
@@ -246,31 +287,18 @@ class _ConversationScreenState extends State<ConversationScreen> {
         );
       }
     } catch (e) {
+      _inFlightClientIds.remove(clientMessageId);
       if (mounted) {
         setState(() {
-          _error = 'Encryption failed (message kept in composer): $e';
+          _error = 'Encryption/storage failed (message kept in composer): $e';
           _sending = false;
         });
       }
       return;
     }
 
-    final payload = {
-      'conversationId': _convId,
-      'clientMessageId': clientMessageId,
-      'ciphertext': env.ciphertext,
-      'iv': env.iv,
-      'protocol': env.protocol,
-      'envelopeVersion': env.envelopeVersion,
-      'algorithm': env.algorithm,
-      if (env.groupEpoch != null) 'groupEpoch': env.groupEpoch,
-      if (_replyTo != null) 'replyToMessageId': _replyTo!['id'].toString(),
-      'queuedAt': DateTime.now().toIso8601String(),
-      'localPreview': base64Encode(utf8.encode(text)),
-    };
-
     try {
-      await widget.api.sendEncryptedMessage(
+      final ack = await widget.api.sendEncryptedMessage(
         conversationId: _convId,
         clientMessageId: clientMessageId,
         ciphertext: env.ciphertext,
@@ -281,30 +309,97 @@ class _ConversationScreenState extends State<ConversationScreen> {
         groupEpoch: env.groupEpoch,
         replyToMessageId: _replyTo?['id']?.toString(),
       );
-      // Clear composer ONLY after server accepts the encrypted message
+      ZyroApiClient.validateMessageAck(
+        ack,
+        expectedConversationId: _convId,
+        expectedClientMessageId: clientMessageId,
+      );
+      // Clear composer ONLY after verified server ACK
       _composer.clear();
       _replyTo = null;
       await _loadMessagesAndOutbox();
     } catch (e) {
-      await _store.enqueueOutbox(payload);
-      _composer.clear();
-      _replyTo = null;
-      if (mounted) {
-        setState(() => _error = 'Offline — saved encrypted envelope to Keystore outbox for retry.');
+      if (_isTransientError(e)) {
+        // Queue ONLY retryable transient failures into crash-safe integrity-verified outbox
+        final backoff = ZyroSecureKeyStore.computeRetryBackoff(0);
+        try {
+          await _store.enqueueOutbox({
+            'conversationId': _convId,
+            'clientMessageId': clientMessageId,
+            'ciphertext': env.ciphertext,
+            'iv': env.iv,
+            'protocol': env.protocol,
+            'envelopeVersion': env.envelopeVersion,
+            'algorithm': env.algorithm,
+            if (env.groupEpoch != null) 'groupEpoch': env.groupEpoch,
+            if (_replyTo != null) 'replyToMessageId': _replyTo!['id'].toString(),
+            'queuedAt': DateTime.now().toIso8601String(),
+            'nextRetryAt': DateTime.now().add(backoff).toIso8601String(),
+            'retryCount': 0,
+            'status': 'queued',
+            'localPreview': base64Encode(utf8.encode(text)),
+          });
+          _composer.clear();
+          _replyTo = null;
+          if (mounted) {
+            setState(() => _error = 'Transient network error — queued in integrity-verified outbox.');
+          }
+          await _loadMessagesAndOutbox();
+        } on SecureStorageException catch (se) {
+          // Fail closed: keep message in composer when secure storage cannot persist outbox!
+          if (mounted) {
+            setState(() => _error = 'Outbox persistence failed (message kept in composer): ${se.message}');
+          }
+        }
+      } else {
+        // Permanent rejection (400/401/403/404/409/422 or invalid ACK): DO NOT queue; preserve composer!
+        final isEpoch = e is ZyroApiException && e.isStaleEpoch;
+        if (mounted) {
+          setState(() {
+            _error = isEpoch
+                ? 'Group epoch changed — refresh conversation and resend (composer preserved).'
+                : 'Message rejected by server (composer preserved): $e';
+          });
+        }
       }
-      await _loadMessagesAndOutbox();
     } finally {
+      _inFlightClientIds.remove(clientMessageId);
       if (mounted) setState(() => _sending = false);
     }
   }
 
   Future<void> _flushOutbox() async {
-    final pending = await _store.loadOutbox();
+    List<Map<String, dynamic>> pending;
+    try {
+      pending = await _store.loadOutbox();
+    } on SecureStorageException catch (e) {
+      if (mounted) setState(() => _error = 'Cannot read outbox: ${e.message}');
+      return;
+    }
+
+    final now = DateTime.now();
     for (final item in pending.where((o) => o['conversationId'] == _convId)) {
+      final status = item['status']?.toString() ?? 'queued';
+      if (status == 'stale_epoch' || status == 'failed_permanent') continue;
+      final retryCount = (item['retryCount'] as num?)?.toInt() ?? 0;
+      if (retryCount >= ZyroSecureKeyStore.maxOutboxRetries) {
+        await _store.updateOutboxItem(item['clientMessageId'].toString(), {
+          'status': 'failed_permanent',
+          'lastError': 'Max retries exceeded',
+        });
+        continue;
+      }
+      final nextRetry = DateTime.tryParse(item['nextRetryAt']?.toString() ?? '');
+      if (nextRetry != null && nextRetry.isAfter(now)) continue;
+
+      final cid = item['clientMessageId'].toString();
+      if (_inFlightClientIds.contains(cid)) continue;
+      _inFlightClientIds.add(cid);
+
       try {
-        await widget.api.sendEncryptedMessage(
+        final ack = await widget.api.sendEncryptedMessage(
           conversationId: item['conversationId'].toString(),
-          clientMessageId: item['clientMessageId'].toString(),
+          clientMessageId: cid,
           ciphertext: item['ciphertext'].toString(),
           iv: item['iv'].toString(),
           protocol: item['protocol'].toString(),
@@ -313,10 +408,52 @@ class _ConversationScreenState extends State<ConversationScreen> {
           groupEpoch: (item['groupEpoch'] as num?)?.toInt(),
           replyToMessageId: item['replyToMessageId']?.toString(),
         );
-        await _store.removeOutbox(item['clientMessageId'].toString());
-      } catch (_) {}
+        ZyroApiClient.validateMessageAck(
+          ack,
+          expectedConversationId: _convId,
+          expectedClientMessageId: cid,
+        );
+        await _store.removeOutbox(cid);
+      } catch (e) {
+        if (e is ZyroApiException && e.isStaleEpoch) {
+          // Stop retrying stale group-epoch messages immediately
+          await _store.updateOutboxItem(cid, {
+            'status': 'stale_epoch',
+            'lastError': e.message,
+          });
+        } else if (!_isTransientError(e)) {
+          await _store.updateOutboxItem(cid, {
+            'status': 'failed_permanent',
+            'lastError': e.toString(),
+          });
+        } else {
+          final nextCount = retryCount + 1;
+          final backoff = ZyroSecureKeyStore.computeRetryBackoff(nextCount);
+          await _store.updateOutboxItem(cid, {
+            'status': 'queued',
+            'retryCount': nextCount,
+            'nextRetryAt': DateTime.now().add(backoff).toIso8601String(),
+            'lastError': e.toString(),
+          });
+        }
+      } finally {
+        _inFlightClientIds.remove(cid);
+      }
     }
     await _loadMessagesAndOutbox();
+  }
+
+  String _formatOutboxLabel(Map<String, dynamic> q) {
+    final status = q['status']?.toString() ?? 'queued';
+    final retries = (q['retryCount'] as num?)?.toInt() ?? 0;
+    switch (status) {
+      case 'stale_epoch':
+        return '⚠️ stale epoch — discard & re-encrypt';
+      case 'failed_permanent':
+        return '❌ failed permanently';
+      default:
+        return '🕒 queued (retry $retries/${ZyroSecureKeyStore.maxOutboxRetries})';
+    }
   }
 
   @override
@@ -337,7 +474,7 @@ class _ConversationScreenState extends State<ConversationScreen> {
           children: [
             Text(title, style: const TextStyle(fontSize: 16)),
             Text(
-              _isGroup ? 'Group E2EE • Epoch $_groupEpoch' : 'Direct E2EE • P-256 AES-256-GCM',
+              _isGroup ? 'Group E2EE • Epoch $_groupEpoch • AAD v1' : 'Direct E2EE • P-256 AES-256-GCM',
               style: const TextStyle(fontSize: 11, color: Color(0xFF00D4FF)),
             ),
           ],
@@ -376,7 +513,7 @@ class _ConversationScreenState extends State<ConversationScreen> {
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
             color: const Color(0xFF0F1F3D),
             child: Text(
-              'Crypto: $_cryptoBackend (static ECDH — no Double Ratchet FS/PCS yet)',
+              'Crypto: $_cryptoBackend (static ECDH — NO Double Ratchet FS/PCS)',
               style: const TextStyle(fontSize: 10, color: Color(0xFFBFE8FF)),
             ),
           ),
@@ -417,14 +554,29 @@ class _ConversationScreenState extends State<ConversationScreen> {
                                 : 'Queued encrypted message';
                             return Align(
                               alignment: Alignment.centerRight,
-                              child: Container(
-                                margin: const EdgeInsets.symmetric(vertical: 4),
-                                padding: const EdgeInsets.all(10),
-                                decoration: BoxDecoration(
-                                  color: const Color(0xFF334155),
-                                  borderRadius: BorderRadius.circular(14),
+                              child: GestureDetector(
+                                onLongPress: () => _discardOutboxItem(q['clientMessageId'].toString()),
+                                child: Container(
+                                  margin: const EdgeInsets.symmetric(vertical: 4),
+                                  padding: const EdgeInsets.all(10),
+                                  decoration: BoxDecoration(
+                                    color: q['status'] == 'stale_epoch' || q['status'] == 'failed_permanent'
+                                        ? const Color(0xFF5A1F1F)
+                                        : const Color(0xFF334155),
+                                    borderRadius: BorderRadius.circular(14),
+                                  ),
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.end,
+                                    children: [
+                                      Text(preview, style: const TextStyle(fontSize: 13)),
+                                      const SizedBox(height: 3),
+                                      Text(
+                                        _formatOutboxLabel(q),
+                                        style: const TextStyle(fontSize: 10, color: Colors.white70),
+                                      ),
+                                    ],
+                                  ),
                                 ),
-                                child: Text('🕒 $preview (queued)', style: const TextStyle(fontSize: 13)),
                               ),
                             );
                           }
@@ -437,6 +589,10 @@ class _ConversationScreenState extends State<ConversationScreen> {
                               .join(' ');
                           final receipts = m['receipts'] as List<dynamic>? ?? [];
                           final readCount = receipts.where((r) => r['readAt'] != null).length;
+                          final deliveredCount = receipts.where((r) => r['deliveredAt'] != null).length;
+                          final receiptText = readCount > 0
+                              ? 'Read ✓✓'
+                              : (deliveredCount > 0 ? 'Delivered ✓✓' : 'Sent ✓');
 
                           return Align(
                             alignment: isMe ? Alignment.centerRight : Alignment.centerLeft,
@@ -460,7 +616,7 @@ class _ConversationScreenState extends State<ConversationScreen> {
                                     ],
                                     const SizedBox(height: 4),
                                     Text(
-                                      isMe ? (readCount > 0 ? 'Read ✓✓' : 'Sent ✓') : 'Verified E2EE',
+                                      isMe ? receiptText : 'Verified E2EE',
                                       style: const TextStyle(fontSize: 10, color: Colors.white70),
                                     ),
                                   ],
@@ -527,6 +683,15 @@ class _ConversationScreenState extends State<ConversationScreen> {
         ],
       ),
     );
+  }
+
+  Future<void> _discardOutboxItem(String clientMessageId) async {
+    try {
+      await _store.removeOutbox(clientMessageId);
+      await _loadMessagesAndOutbox();
+    } on SecureStorageException catch (e) {
+      if (mounted) setState(() => _error = e.message);
+    }
   }
 
   Future<void> _showMessageActions(Map<String, dynamic> m, bool isMe) async {

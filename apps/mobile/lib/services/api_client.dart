@@ -1,7 +1,34 @@
 import 'dart:convert';
 import 'package:http/http.dart' as http;
 
-/// REST API client for ZYRO Connect V2 backend (Android & iOS).
+/// Typed API error distinguishing retryable transient failures from permanent rejections.
+class ZyroApiException implements Exception {
+  final int? statusCode;
+  final String message;
+  final bool isTransient;
+  final bool isStaleEpoch;
+
+  const ZyroApiException({
+    this.statusCode,
+    required this.message,
+    required this.isTransient,
+    this.isStaleEpoch = false,
+  });
+
+  static bool isTransientStatus(int status) =>
+      status == 408 || status == 429 || status == 500 || status == 502 || status == 503 || status == 504;
+
+  static bool looksLikeStaleEpoch(int status, String message) {
+    if (status != 400 && status != 409) return false;
+    final lower = message.toLowerCase();
+    return lower.contains('epoch') || lower.contains('rotate and re-encrypt');
+  }
+
+  @override
+  String toString() => 'ZyroApiException(status=$statusCode, transient=$isTransient): $message';
+}
+
+/// REST API client for ZYRO Connect V2.3 backend (Android & iOS).
 /// On Android emulator use http://10.0.2.2:4000; on iOS simulator use http://localhost:4000.
 /// Production deployments MUST pass an HTTPS baseUrl.
 class ZyroApiClient {
@@ -35,9 +62,40 @@ class ZyroApiClient {
       final msg = decoded is Map && decoded['message'] != null
           ? decoded['message'].toString()
           : 'HTTP ${res.statusCode}';
-      throw Exception('$label failed: $msg');
+      throw ZyroApiException(
+        statusCode: res.statusCode,
+        message: '$label failed: $msg',
+        isTransient: ZyroApiException.isTransientStatus(res.statusCode),
+        isStaleEpoch: ZyroApiException.looksLikeStaleEpoch(res.statusCode, msg),
+      );
     }
     return decoded is Map<String, dynamic> ? decoded : {'data': decoded};
+  }
+
+  /// Validates that a server message ACK echoes matching id, conversationId, and clientMessageId.
+  static void validateMessageAck(
+    Map<String, dynamic> ack, {
+    required String expectedConversationId,
+    required String expectedClientMessageId,
+  }) {
+    final id = ack['id']?.toString() ?? '';
+    final cid = ack['clientMessageId']?.toString() ?? '';
+    final convId = ack['conversationId']?.toString() ?? '';
+    if (id.isEmpty) {
+      throw const ZyroApiException(message: 'Invalid server ACK: missing message id.', isTransient: true);
+    }
+    if (cid != expectedClientMessageId) {
+      throw const ZyroApiException(
+        message: 'Invalid server ACK: clientMessageId mismatch.',
+        isTransient: false,
+      );
+    }
+    if (convId != expectedConversationId) {
+      throw const ZyroApiException(
+        message: 'Invalid server ACK: conversationId mismatch.',
+        isTransient: false,
+      );
+    }
   }
 
   // --- Auth & Devices ---

@@ -245,37 +245,122 @@ class ZyroNativeCrypto {
     return rawKeyB64;
   }
 
+  static const String groupMessageAadDomain = 'zyro-group-msg-aad-v1';
+
+  /// Byte-for-byte identical to `@zyro/shared` `buildGroupMessageAadV1`.
+  static String buildGroupMessageAadV1({
+    required String conversationId,
+    required String senderDeviceId,
+    required int groupEpoch,
+    required String clientMessageId,
+    String protocol = groupE2eeProtocol,
+    int envelopeVersion = 2,
+  }) {
+    if (conversationId.isEmpty ||
+        senderDeviceId.isEmpty ||
+        clientMessageId.isEmpty ||
+        protocol.isEmpty) {
+      throw ArgumentError(
+        'Group message AAD requires non-empty conversationId, senderDeviceId, clientMessageId, and protocol.',
+      );
+    }
+    if (groupEpoch < 1) throw ArgumentError('Group message AAD requires groupEpoch >= 1.');
+    if (envelopeVersion < 2) throw ArgumentError('Group message AAD requires envelopeVersion >= 2.');
+    return jsonEncode([
+      groupMessageAadDomain,
+      conversationId,
+      senderDeviceId,
+      groupEpoch,
+      clientMessageId,
+      protocol,
+      envelopeVersion,
+    ]);
+  }
+
+  Future<Map<String, dynamic>> getSecurityCapabilities() async {
+    try {
+      final caps = await _channel.invokeMapMethod<String, dynamic>('getSecurityCapabilities');
+      if (caps != null) return caps;
+    } catch (_) {}
+    return _store.getSecurityCapabilities();
+  }
+
   Future<EncryptedEnvelope> encryptGroupMessage({
     required String plaintext,
     required String senderKeyBase64,
+    required String conversationId,
+    required String senderDeviceId,
     required int epoch,
+    required String clientMessageId,
+    int envelopeVersion = 2,
   }) async {
+    final aad = buildGroupMessageAadV1(
+      conversationId: conversationId,
+      senderDeviceId: senderDeviceId,
+      groupEpoch: epoch,
+      clientMessageId: clientMessageId,
+      protocol: groupE2eeProtocol,
+      envelopeVersion: envelopeVersion,
+    );
     final res = await _channel.invokeMapMethod<String, dynamic>('encryptAesGcmRaw', {
       'keyBase64': senderKeyBase64,
       'plaintextBase64': base64Encode(utf8.encode(plaintext)),
+      'aadBase64': base64Encode(utf8.encode(aad)),
     });
     if (res == null) throw StateError('Native encryptGroupMessage returned null.');
     return EncryptedEnvelope(
       ciphertext: res['ciphertext'].toString(),
       iv: res['iv'].toString(),
       protocol: groupE2eeProtocol,
+      envelopeVersion: envelopeVersion,
       algorithm: 'SENDER-KEY-P256+HKDF-SHA256+AES-256-GCM',
       groupEpoch: epoch,
     );
   }
 
+  /// Decrypts a group sender-key message using canonical V2.3 AAD binding.
+  /// Legacy no-AAD V2.0 envelopes are REJECTED by default unless `allowLegacyV20NoAad: true` is passed.
   Future<String> decryptGroupMessage({
     required String ciphertext,
     required String iv,
     required String senderKeyBase64,
+    required String conversationId,
+    required String senderDeviceId,
+    required int epoch,
+    required String clientMessageId,
+    String protocol = groupE2eeProtocol,
+    int envelopeVersion = 2,
+    bool allowLegacyV20NoAad = false,
   }) async {
-    final plainB64 = await _channel.invokeMethod<String>('decryptAesGcmRaw', {
-      'keyBase64': senderKeyBase64,
-      'ciphertext': ciphertext,
-      'iv': iv,
-    });
-    if (plainB64 == null) throw StateError('Native decryptGroupMessage returned null.');
-    return utf8.decode(base64Decode(plainB64));
+    final aad = buildGroupMessageAadV1(
+      conversationId: conversationId,
+      senderDeviceId: senderDeviceId,
+      groupEpoch: epoch,
+      clientMessageId: clientMessageId,
+      protocol: protocol,
+      envelopeVersion: envelopeVersion,
+    );
+    try {
+      final plainB64 = await _channel.invokeMethod<String>('decryptAesGcmRaw', {
+        'keyBase64': senderKeyBase64,
+        'ciphertext': ciphertext,
+        'iv': iv,
+        'aadBase64': base64Encode(utf8.encode(aad)),
+      });
+      if (plainB64 == null) throw StateError('Native decryptGroupMessage returned null.');
+      return utf8.decode(base64Decode(plainB64));
+    } catch (e) {
+      if (allowLegacyV20NoAad && envelopeVersion == 2) {
+        final legacyB64 = await _channel.invokeMethod<String>('decryptAesGcmRaw', {
+          'keyBase64': senderKeyBase64,
+          'ciphertext': ciphertext,
+          'iv': iv,
+        });
+        if (legacyB64 == null) throw StateError('Legacy decryptGroupMessage returned null.');
+        return utf8.decode(base64Decode(legacyB64));
+      }
+      rethrow;
+    }
   }
 
   // --- Media Encryption / Decryption (V2.2 AAD-bound, static ECDH wrap — no FS) ---

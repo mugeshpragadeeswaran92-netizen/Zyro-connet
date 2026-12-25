@@ -24,7 +24,12 @@
  *    but must be combined with strict CSP to reduce same-origin XSS confused-deputy risk.
  */
 
-import { formatSafetyNumberFromHash, type SafetyNumberResult } from '@zyro/shared';
+import {
+  buildGroupMessageAadV1,
+  formatSafetyNumberFromHash,
+  type GroupMessageAadContext,
+  type SafetyNumberResult,
+} from '@zyro/shared';
 
 export const DIRECT_E2EE_PROTOCOL = 'e2ee-ecdh-p256-aes256gcm-v1';
 export const GROUP_E2EE_PROTOCOL = 'e2ee-sender-key-v1';
@@ -422,31 +427,54 @@ export async function unwrapAndStoreGroupSenderKey(params: {
 export async function encryptWithGroupSenderKey(
   plaintext: string,
   senderKey: CryptoKey,
-): Promise<{ ciphertext: string; iv: string; protocol: string }> {
+  aadContext: GroupMessageAadContext,
+): Promise<{ ciphertext: string; iv: string; protocol: string; envelopeVersion: number }> {
   const ivBytes = crypto.getRandomValues(new Uint8Array(12));
+  const aadBytes = new TextEncoder().encode(buildGroupMessageAadV1(aadContext));
   const cipherBuf = await crypto.subtle.encrypt(
-    { name: 'AES-GCM', iv: ivBytes },
+    { name: 'AES-GCM', iv: ivBytes, additionalData: aadBytes },
     senderKey,
     new TextEncoder().encode(plaintext),
   );
   return {
     ciphertext: bufToBase64(cipherBuf),
     iv: bufToBase64(ivBytes),
-    protocol: GROUP_E2EE_PROTOCOL,
+    protocol: aadContext.protocol || GROUP_E2EE_PROTOCOL,
+    envelopeVersion: aadContext.envelopeVersion,
   };
 }
 
+/**
+ * Decrypts a group sender-key message using canonical V2.3 AAD binding.
+ * Legacy no-AAD V2.0 envelopes are REJECTED by default; callers must pass
+ * `allowLegacyV20NoAad: true` explicitly to support historical pre-V2.3 messages.
+ */
 export async function decryptWithGroupSenderKey(
   ciphertext: string,
   iv: string,
   senderKey: CryptoKey,
+  aadContext: GroupMessageAadContext,
+  options?: { allowLegacyV20NoAad?: boolean },
 ): Promise<string> {
-  const plainBuf = await crypto.subtle.decrypt(
-    { name: 'AES-GCM', iv: base64ToBuf(iv) as BufferSource },
-    senderKey,
-    base64ToBuf(ciphertext) as BufferSource,
-  );
-  return new TextDecoder().decode(plainBuf);
+  const aadBytes = new TextEncoder().encode(buildGroupMessageAadV1(aadContext));
+  try {
+    const plainBuf = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: base64ToBuf(iv) as BufferSource, additionalData: aadBytes },
+      senderKey,
+      base64ToBuf(ciphertext) as BufferSource,
+    );
+    return new TextDecoder().decode(plainBuf);
+  } catch (err) {
+    if (options?.allowLegacyV20NoAad === true && aadContext.envelopeVersion === 2) {
+      const legacyBuf = await crypto.subtle.decrypt(
+        { name: 'AES-GCM', iv: base64ToBuf(iv) as BufferSource },
+        senderKey,
+        base64ToBuf(ciphertext) as BufferSource,
+      );
+      return new TextDecoder().decode(legacyBuf);
+    }
+    throw err;
+  }
 }
 
 export async function computeSafetyNumber(

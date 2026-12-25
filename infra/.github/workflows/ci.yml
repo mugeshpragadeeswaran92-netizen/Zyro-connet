@@ -74,6 +74,7 @@ jobs:
           node scripts/test-v2-suite.mjs
           node scripts/test-v21-remediation.mjs
           node scripts/test-v22-crypto-concurrency.mjs
+          node scripts/test-v23-interop-and-reliability.mjs
           node scripts/test-e2e-messaging.mjs
 
   flutter-verify:

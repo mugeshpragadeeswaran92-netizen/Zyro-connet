@@ -10,6 +10,8 @@ import UIKit
   private let serviceName = "com.zyro.connect.secure"
   private let identityPrivKey = "zyro_identity_ecdh_raw_v1"
   private let signingPrivKey = "zyro_identity_ecdsa_raw_v1"
+  private let identityMarkerKey = "zyro_identity_ecdh_exists_v1"
+  private let signingMarkerKey = "zyro_identity_ecdsa_exists_v1"
 
   override func application(
     _ application: UIApplication,
@@ -26,33 +28,45 @@ import UIKit
     keystoreChannel.setMethodCallHandler { [weak self] call, result in
       guard let self = self else { return }
       let args = call.arguments as? [String: Any]
-      switch call.method {
-      case "put":
-        guard let key = args?["key"] as? String, let value = args?["value"] as? String else {
-          result(FlutterError(code: "ARG", message: "Missing key or value", details: nil))
-          return
+      do {
+        switch call.method {
+        case "put":
+          guard let key = args?["key"] as? String, let value = args?["value"] as? String else {
+            result(FlutterError(code: "ARG", message: "Missing key or value", details: nil))
+            return
+          }
+          try self.saveToKeychain(
+            key: key,
+            data: Data(value.utf8),
+            accessibility: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+          )
+          result(true)
+        case "get":
+          guard let key = args?["key"] as? String else {
+            result(FlutterError(code: "ARG", message: "Missing key", details: nil))
+            return
+          }
+          if let data = try self.readDataFromKeychain(key: key) {
+            result(String(data: data, encoding: .utf8))
+          } else {
+            result(nil)
+          }
+        case "delete":
+          guard let key = args?["key"] as? String else {
+            result(FlutterError(code: "ARG", message: "Missing key", details: nil))
+            return
+          }
+          try self.deleteFromKeychain(key: key)
+          result(true)
+        case "getSecurityCapabilities":
+          result(self.securityCapabilities())
+        case "platformInfo":
+          result("iOS Keychain (kSecAttrAccessibleWhenUnlockedThisDeviceOnly, SecureEnclave.isAvailable=\(SecureEnclave.isAvailable))")
+        default:
+          result(FlutterMethodNotImplemented)
         }
-        result(self.saveToKeychain(key: key, data: Data(value.utf8)))
-      case "get":
-        guard let key = args?["key"] as? String else {
-          result(FlutterError(code: "ARG", message: "Missing key", details: nil))
-          return
-        }
-        if let data = self.readDataFromKeychain(key: key) {
-          result(String(data: data, encoding: .utf8))
-        } else {
-          result(nil)
-        }
-      case "delete":
-        guard let key = args?["key"] as? String else {
-          result(FlutterError(code: "ARG", message: "Missing key", details: nil))
-          return
-        }
-        result(self.deleteFromKeychain(key: key))
-      case "platformInfo":
-        result("iOS Keychain (kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly)")
-      default:
-        result(FlutterMethodNotImplemented)
+      } catch {
+        result(FlutterError(code: "KEYCHAIN_ERROR", message: error.localizedDescription, details: nil))
       }
     }
 
@@ -64,6 +78,8 @@ import UIKit
         switch call.method {
         case "getOrCreateIdentityKey":
           result(try self.getOrCreateIdentityKey())
+        case "getSecurityCapabilities":
+          result(self.securityCapabilities())
         case "signRegistrationProof":
           guard let msg = args?["message"] as? String else {
             result(FlutterError(code: "ARG", message: "Missing message", details: nil))
@@ -132,11 +148,21 @@ import UIKit
           result(plain.base64EncodedString())
         case "generateRandomBytes":
           let length = args?["length"] as? Int ?? 32
+          guard length >= 1 && length <= 1024 else {
+            result(FlutterError(code: "ARG", message: "Random byte length must be between 1 and 1024", details: nil))
+            return
+          }
           var bytes = [UInt8](repeating: 0, count: length)
-          _ = SecRandomCopyBytes(kSecRandomDefault, length, &bytes)
-          result(Data(bytes).base64EncodedString())
+          let status = SecRandomCopyBytes(kSecRandomDefault, length, &bytes)
+          guard status == errSecSuccess else {
+            result(FlutterError(code: "RNG_ERROR", message: "SecRandomCopyBytes failed with OSStatus \(status)", details: nil))
+            return
+          }
+          let encoded = Data(bytes).base64EncodedString()
+          bytes.resetBytes(in: 0..<bytes.count)
+          result(encoded)
         case "platformInfo":
-          result("Apple CryptoKit P-256 ECDH/ECDSA + HKDF-SHA-256 + AES-256-GCM (Keychain-backed)")
+          result("Apple CryptoKit P-256 ECDH/ECDSA + HKDF-SHA-256 + AES-256-GCM (Keychain WhenUnlockedThisDeviceOnly; SecureEnclave.isAvailable=\(SecureEnclave.isAvailable))")
         default:
           result(FlutterMethodNotImplemented)
         }
@@ -146,21 +172,58 @@ import UIKit
     }
   }
 
+  private func securityCapabilities() -> [String: Any] {
+    return [
+      "platform": "ios",
+      "keystoreType": "iOS Keychain (kSecAttrAccessibleWhenUnlockedThisDeviceOnly)",
+      // CryptoKit P256.KeyAgreement keys stored as raw bytes in Keychain are NOT Secure Enclave-bound.
+      "masterKeyHardwareBacked": false,
+      "masterKeySecurityLevel": "KEYCHAIN_DEVICE_ONLY",
+      "identityKeyNonExportableInHardware": false,
+      "secureEnclaveSupported": SecureEnclave.isAvailable,
+      "iosAccessibility": "kSecAttrAccessibleWhenUnlockedThisDeviceOnly",
+    ]
+  }
+
   private func loadOrCreateAgreementKey() throws -> P256.KeyAgreement.PrivateKey {
-    if let data = readDataFromKeychain(key: identityPrivKey) {
+    if let data = try readDataFromKeychain(key: identityPrivKey) {
       return try P256.KeyAgreement.PrivateKey(rawRepresentation: data)
     }
+    if UserDefaults.standard.bool(forKey: identityMarkerKey) {
+      throw NSError(
+        domain: "ZyroKeychain",
+        code: 100,
+        userInfo: [NSLocalizedDescriptionKey: "KEYCHAIN_PERSISTENCE_CORRUPT: Existing identity key marker found but private key missing from Keychain. Refusing silent key regeneration."]
+      )
+    }
     let key = P256.KeyAgreement.PrivateKey()
-    _ = saveToKeychain(key: identityPrivKey, data: key.rawRepresentation)
+    try saveToKeychain(
+      key: identityPrivKey,
+      data: key.rawRepresentation,
+      accessibility: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+    )
+    UserDefaults.standard.set(true, forKey: identityMarkerKey)
     return key
   }
 
   private func loadOrCreateSigningKey() throws -> P256.Signing.PrivateKey {
-    if let data = readDataFromKeychain(key: signingPrivKey) {
+    if let data = try readDataFromKeychain(key: signingPrivKey) {
       return try P256.Signing.PrivateKey(rawRepresentation: data)
     }
+    if UserDefaults.standard.bool(forKey: signingMarkerKey) {
+      throw NSError(
+        domain: "ZyroKeychain",
+        code: 101,
+        userInfo: [NSLocalizedDescriptionKey: "KEYCHAIN_PERSISTENCE_CORRUPT: Existing signing key marker found but private key missing from Keychain. Refusing silent key regeneration."]
+      )
+    }
     let key = P256.Signing.PrivateKey()
-    _ = saveToKeychain(key: signingPrivKey, data: key.rawRepresentation)
+    try saveToKeychain(
+      key: signingPrivKey,
+      data: key.rawRepresentation,
+      accessibility: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+    )
+    UserDefaults.standard.set(true, forKey: signingMarkerKey)
     return key
   }
 
@@ -214,8 +277,13 @@ import UIKit
     else {
       throw NSError(domain: "ZyroCrypto", code: 3, userInfo: [NSLocalizedDescriptionKey: "Invalid peer EC P-256 JWK"])
     }
-    let raw = try decodeBase64Url(xStr) + decodeBase64Url(yStr)
-    let peerPub = try P256.KeyAgreement.PublicKey(rawRepresentation: raw)
+    let xData = try decodeBase64Url(xStr)
+    let yData = try decodeBase64Url(yStr)
+    guard xData.count == 32 && yData.count == 32 else {
+      throw NSError(domain: "ZyroCrypto", code: 5, userInfo: [NSLocalizedDescriptionKey: "Invalid P-256 coordinate length; expected 32 bytes each"])
+    }
+    // CryptoKit P256.KeyAgreement.PublicKey(rawRepresentation:) validates the point lies on P-256
+    let peerPub = try P256.KeyAgreement.PublicKey(rawRepresentation: xData + yData)
     let myPriv = try loadOrCreateAgreementKey()
     let shared = try myPriv.sharedSecretFromKeyAgreement(with: peerPub)
     return shared.hkdfDerivedSymmetricKey(
@@ -228,7 +296,10 @@ import UIKit
 
   private func encryptAesGcm(key: SymmetricKey, plaintext: Data, aad: Data?) throws -> [String: String] {
     var ivBytes = [UInt8](repeating: 0, count: 12)
-    _ = SecRandomCopyBytes(kSecRandomDefault, 12, &ivBytes)
+    let status = SecRandomCopyBytes(kSecRandomDefault, 12, &ivBytes)
+    guard status == errSecSuccess else {
+      throw NSError(domain: "ZyroCrypto", code: 6, userInfo: [NSLocalizedDescriptionKey: "SecRandomCopyBytes failed with OSStatus \(status)"])
+    }
     let nonce = try AES.GCM.Nonce(data: ivBytes)
     let sealed = try AES.GCM.seal(plaintext, using: key, nonce: nonce, authenticating: aad ?? Data())
     let combined = sealed.ciphertext + sealed.tag
@@ -239,6 +310,9 @@ import UIKit
   }
 
   private func decryptAesGcm(key: SymmetricKey, ciphertextWithTag: Data, iv: Data, aad: Data?) throws -> Data {
+    guard iv.count == 12 else {
+      throw NSError(domain: "ZyroCrypto", code: 7, userInfo: [NSLocalizedDescriptionKey: "Invalid AES-GCM IV length; expected 12 bytes"])
+    }
     guard ciphertextWithTag.count >= 16 else {
       throw NSError(domain: "ZyroCrypto", code: 4, userInfo: [NSLocalizedDescriptionKey: "Ciphertext too short"])
     }
@@ -249,19 +323,25 @@ import UIKit
     return try AES.GCM.open(box, using: key, authenticating: aad ?? Data())
   }
 
-  private func saveToKeychain(key: String, data: Data) -> Bool {
-    deleteFromKeychain(key: key)
+  private func saveToKeychain(key: String, data: Data, accessibility: CFString) throws {
+    try deleteFromKeychain(key: key)
     let query: [String: Any] = [
       kSecClass as String: kSecClassGenericPassword,
       kSecAttrService as String: serviceName,
       kSecAttrAccount as String: key,
       kSecValueData as String: data,
-      kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+      kSecAttrAccessible as String: accessibility,
     ]
-    return SecItemAdd(query as CFDictionary, nil) == errSecSuccess
+    let status = SecItemAdd(query as CFDictionary, nil)
+    guard status == errSecSuccess else {
+      throw NSError(domain: "ZyroKeychain", code: Int(status), userInfo: [NSLocalizedDescriptionKey: "SecItemAdd failed with OSStatus \(status) for key=\(key)"])
+    }
+    guard let readBack = try readDataFromKeychain(key: key), readBack == data else {
+      throw NSError(domain: "ZyroKeychain", code: -1, userInfo: [NSLocalizedDescriptionKey: "Keychain persistence verification failed for key=\(key)"])
+    }
   }
 
-  private func readDataFromKeychain(key: String) -> Data? {
+  private func readDataFromKeychain(key: String) throws -> Data? {
     let query: [String: Any] = [
       kSecClass as String: kSecClassGenericPassword,
       kSecAttrService as String: serviceName,
@@ -271,18 +351,24 @@ import UIKit
     ]
     var item: CFTypeRef?
     let status = SecItemCopyMatching(query as CFDictionary, &item)
-    guard status == errSecSuccess, let data = item as? Data else { return nil }
+    if status == errSecItemNotFound {
+      return nil
+    }
+    guard status == errSecSuccess, let data = item as? Data else {
+      throw NSError(domain: "ZyroKeychain", code: Int(status), userInfo: [NSLocalizedDescriptionKey: "SecItemCopyMatching failed with OSStatus \(status) for key=\(key)"])
+    }
     return data
   }
 
-  @discardableResult
-  private func deleteFromKeychain(key: String) -> Bool {
+  private func deleteFromKeychain(key: String) throws {
     let query: [String: Any] = [
       kSecClass as String: kSecClassGenericPassword,
       kSecAttrService as String: serviceName,
       kSecAttrAccount as String: key,
     ]
     let status = SecItemDelete(query as CFDictionary)
-    return status == errSecSuccess || status == errSecItemNotFound
+    guard status == errSecSuccess || status == errSecItemNotFound else {
+      throw NSError(domain: "ZyroKeychain", code: Int(status), userInfo: [NSLocalizedDescriptionKey: "SecItemDelete failed with OSStatus \(status) for key=\(key)"])
+    }
   }
 }

@@ -9,6 +9,9 @@ import {
   CRYPTO_PROFILE_REGISTRY,
   validateEnvelopeNoDowngrade,
   negotiateHighestAlgorithm,
+  buildGroupMessageAadV1,
+  buildMediaCiphertextAad,
+  buildMediaWrapAad,
 } from './index';
 
 describe('@zyro/shared', () => {
@@ -72,5 +75,36 @@ describe('@zyro/shared', () => {
       ['HYBRID-X25519-MLKEM768+HKDF-SHA384+AES-256-GCM', 'ECDH-P256+HKDF-SHA256+AES-256-GCM'],
     );
     assert.equal(chosen?.id, 'ECDH-P256+HKDF-SHA256+AES-256-GCM');
+  });
+
+  it('builds deterministic collision-free canonical V2.3 group and media AAD strings', () => {
+    const aad = buildGroupMessageAadV1({
+      conversationId: 'conv:1',
+      senderDeviceId: 'dev:2',
+      groupEpoch: 3,
+      clientMessageId: 'msg:4',
+      protocol: 'e2ee-sender-key-v1',
+      envelopeVersion: 2,
+    });
+    assert.equal(
+      aad,
+      '["zyro-group-msg-aad-v1","conv:1","dev:2",3,"msg:4","e2ee-sender-key-v1",2]',
+    );
+    assert.throws(() =>
+      buildGroupMessageAadV1({
+        conversationId: '',
+        senderDeviceId: 'd',
+        groupEpoch: 1,
+        clientMessageId: 'm',
+        protocol: 'e2ee-sender-key-v1',
+        envelopeVersion: 2,
+      }),
+    );
+    assert.equal(buildMediaCiphertextAad('c1', 'd1'), 'zyro-media-v2.2:c1:d1');
+    assert.equal(
+      buildMediaCiphertextAad('c1', 'd1', { mimeType: 'image/png', sizeBytes: 42 }),
+      '["zyro-media-v2.3","c1","d1","image/png",42]',
+    );
+    assert.equal(buildMediaWrapAad('c1', 'd1', 'd2'), 'zyro-media-wrap-aad:c1:d1:d2');
   });
 });
