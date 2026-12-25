@@ -1055,3 +1055,102 @@ model PersistentJobQueue {
   @@index([status, nextRunAt])
 }
 
+// --- V2.5 Post-Quantum Security, Key Transparency & Zero-Knowledge Storage ---
+
+model DevicePqcIdentity {
+  id                   String    @id @default(uuid())
+  deviceId             String    @unique
+  userId               String
+  securityProfile      String    @default("HYBRID_PQ_PREFERRED") // CLASSICAL_V2 | HYBRID_PQ_PREFERRED | HYBRID_PQ_REQUIRED
+  xwingPublicKeyB64    String    // X25519 + ML-KEM-768 standardized X-Wing public key (1216 bytes)
+  mlKem768PublicKeyB64 String    // NIST FIPS 203 ML-KEM-768 public key (1184 bytes)
+  mlDsa65PublicKeyB64  String    // NIST FIPS 204 ML-DSA-65 public key (1952 bytes)
+  keyPackageB64        String?   // Optional serialized RFC 9420 MLS KeyPackage
+  hybridFingerprint    String    // SHA-384 hex digest over canonical PQ public keys
+  ecdsaMigrationSigB64 String?   // Optional legacy ECDSA P-256 signature binding migration from v2.4 key
+  mlDsaSigB64          String    // ML-DSA-65 self-signature binding deviceId + hybridFingerprint
+  keyVersion           Int       @default(1)
+  verifiedAt           DateTime?
+  revokedAt            DateTime?
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+
+  @@index([userId])
+  @@index([hybridFingerprint])
+}
+
+model KeyTransparencyLog {
+  id                String   @id @default(uuid())
+  sequenceNo        Int      @unique @default(autoincrement())
+  userId            String
+  deviceId          String
+  eventType         String   // REGISTER | ROTATE | REVOKE | VERIFY
+  hybridFingerprint String
+  prevEntryHash     String
+  entryHash         String   @unique
+  mlDsaSignatureB64 String?
+  createdAt         DateTime @default(now())
+
+  @@index([userId, deviceId])
+  @@index([sequenceNo])
+}
+
+model ConversationSecurityPolicy {
+  id                 String    @id @default(uuid())
+  conversationId     String    @unique
+  securityProfile    String    @default("HYBRID_PQ_PREFERRED") // CLASSICAL_V2 | HYBRID_PQ_PREFERRED | HYBRID_PQ_REQUIRED
+  minSecurityRank    Int       @default(200) // 200 = classical v2 allowed, 300 = PQ required (fail closed)
+  mlsCipherSuite     String?   // e.g. MLS_256_XWING_AES256GCM_SHA256_MLDSA65
+  legacyWarningAckAt DateTime?
+  updatedByUserId    String?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+}
+
+model DriveManifestIntegrity {
+  id                   String    @id @default(uuid())
+  fileRecordId         String    @unique
+  ownerId              String
+  encryptedManifestB64 String
+  chunkCount           Int       @default(1)
+  chunkSizeBytes       Int       @default(1048576)
+  finalTagSha384       String
+  encryptionProfile    String    @default("HYBRID-X25519-MLKEM768+HKDF-SHA384+AES-256-GCM")
+  contentVersion       Int       @default(1)
+  integrityStatus      String    @default("PENDING") // PENDING | VERIFIED | TAMPERED
+  verifiedDriveOwner   Boolean   @default(false)
+  verifiedAt           DateTime?
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+
+  @@index([ownerId, integrityStatus])
+}
+
+model RecoveryMetadata {
+  id              String    @id @default(uuid())
+  userId          String    @unique
+  keyEnvelopeB64  String    // Client-encrypted recovery envelope (server NEVER receives recovery secret)
+  saltB64         String
+  algorithm       String    @default("BACKUP-PBKDF2-SHA256+AES-256-GCM")
+  recoveryVersion Int       @default(1)
+  hintLabel       String?   // Non-secret user label (e.g. "Offline USB Card")
+  lastVerifiedAt  DateTime?
+  lastRecoveredAt DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+}
+
+model SecurityMonitorEvent {
+  id          String   @id @default(uuid())
+  eventType   String   // KEY_CHANGED | DEVICE_REVOKED | BACKUP_FAILED | STORAGE_INTEGRITY_FAILED | OAUTH_FAILED | DOWNGRADE_REJECTED | SUSPICIOUS_LOGIN | AUTH_FAILED
+  severity    String   @default("INFO") // INFO | WARN | HIGH | CRITICAL
+  userId      String?
+  deviceId    String?
+  metadata    Json     @default("{}") // Strictly non-content metadata; NEVER plaintext, private keys, or secrets
+  createdAt   DateTime @default(now())
+
+  @@index([eventType, createdAt])
+  @@index([severity, createdAt])
+}
+
+

@@ -14,14 +14,16 @@ export type CryptoAlgorithmId =
   | 'SENDER-KEY-P256+HKDF-SHA256+AES-256-GCM'
   | 'MEDIA-AES-256-GCM+ECDH-P256-WRAP'
   | 'HYBRID-X25519-MLKEM768+HKDF-SHA384+AES-256-GCM'
-  | 'ML-DSA-65-DETACHED-SIGNATURE';
+  | 'ML-DSA-65-DETACHED-SIGNATURE'
+  | 'MLS-256-XWING-AES256GCM-MLDSA65';
 
 export interface CryptoProfileDescriptor {
   id: CryptoAlgorithmId;
   protocolName: string;
   envelopeVersion: number;
-  status: 'ACTIVE_V2' | 'PLANNED_V3_PQC';
+  status: 'ACTIVE_V2' | 'IMPLEMENTED_V25_UNAUDITED' | 'PLANNED_V3_PQC';
   implemented: boolean;
+  audited: boolean;
   securityRank: number;
   kem?: string;
   signature?: string;
@@ -36,6 +38,7 @@ export const CRYPTO_PROFILE_REGISTRY: Record<CryptoAlgorithmId, CryptoProfileDes
     envelopeVersion: 2,
     status: 'ACTIVE_V2',
     implemented: true,
+    audited: false,
     securityRank: 200,
     kem: 'ECDH-P256',
     kdf: 'HKDF-SHA-256',
@@ -47,6 +50,7 @@ export const CRYPTO_PROFILE_REGISTRY: Record<CryptoAlgorithmId, CryptoProfileDes
     envelopeVersion: 2,
     status: 'ACTIVE_V2',
     implemented: true,
+    audited: false,
     securityRank: 200,
     kem: 'ECDH-P256-WRAP',
     kdf: 'HKDF-SHA-256',
@@ -58,6 +62,7 @@ export const CRYPTO_PROFILE_REGISTRY: Record<CryptoAlgorithmId, CryptoProfileDes
     envelopeVersion: 2,
     status: 'ACTIVE_V2',
     implemented: true,
+    audited: false,
     securityRank: 200,
     kem: 'ECDH-P256-WRAP',
     kdf: 'HKDF-SHA-256',
@@ -65,23 +70,38 @@ export const CRYPTO_PROFILE_REGISTRY: Record<CryptoAlgorithmId, CryptoProfileDes
   },
   'HYBRID-X25519-MLKEM768+HKDF-SHA384+AES-256-GCM': {
     id: 'HYBRID-X25519-MLKEM768+HKDF-SHA384+AES-256-GCM',
-    protocolName: 'zyro-hybrid-pq-v3-planned',
+    protocolName: 'zyro-hybrid-xwing-hkdf384-aes256gcm-v2.5',
     envelopeVersion: 3,
-    status: 'PLANNED_V3_PQC',
-    implemented: false,
+    status: 'IMPLEMENTED_V25_UNAUDITED',
+    implemented: true,
+    audited: false,
     securityRank: 300,
-    kem: 'X25519+ML-KEM-768',
+    kem: 'X-Wing (X25519+ML-KEM-768)',
     kdf: 'HKDF-SHA-384',
     aead: 'AES-256-GCM',
   },
   'ML-DSA-65-DETACHED-SIGNATURE': {
     id: 'ML-DSA-65-DETACHED-SIGNATURE',
-    protocolName: 'zyro-mldsa65-sig-v3-planned',
+    protocolName: 'zyro-mldsa65-sig-v2.5',
     envelopeVersion: 3,
-    status: 'PLANNED_V3_PQC',
-    implemented: false,
+    status: 'IMPLEMENTED_V25_UNAUDITED',
+    implemented: true,
+    audited: false,
     securityRank: 300,
-    signature: 'ML-DSA-65',
+    signature: 'ML-DSA-65 (FIPS 204)',
+  },
+  'MLS-256-XWING-AES256GCM-MLDSA65': {
+    id: 'MLS-256-XWING-AES256GCM-MLDSA65',
+    protocolName: 'MLS_256_XWING_AES256GCM_SHA256_MLDSA65',
+    envelopeVersion: 3,
+    status: 'IMPLEMENTED_V25_UNAUDITED',
+    implemented: true,
+    audited: false,
+    securityRank: 350,
+    kem: 'X-Wing (X25519+ML-KEM-768)',
+    signature: 'ML-DSA-65 (FIPS 204)',
+    kdf: 'MLS-HKDF-SHA256',
+    aead: 'AES-256-GCM',
   },
 };
 

@@ -12,6 +12,21 @@ import {
   buildGroupMessageAadV1,
   buildMediaCiphertextAad,
   buildMediaWrapAad,
+  PQC_EXPECTED_LENGTHS,
+  PQC_PROTOCOL_ID,
+  PQC_ALGORITHM_ID,
+  generateMlKem768KeyPair,
+  encapsulateMlKem768,
+  decapsulateMlKem768,
+  generateMlDsa65KeyPair,
+  signMlDsa65,
+  verifyMlDsa65,
+  generateXWingKeyPair,
+  computeHybridFingerprintHex,
+  encryptHybridEnvelope,
+  decryptHybridEnvelope,
+  encryptChunkedFile,
+  decryptChunkedFile,
 } from './index';
 
 describe('@zyro/shared', () => {
@@ -51,30 +66,38 @@ describe('@zyro/shared', () => {
     assert.equal(t('ta', 'nav.chats'), 'அரட்டைகள்');
   });
 
-  it('enforces crypto-agility no-downgrade policy and V3 PQC honest registry', () => {
+  it('enforces crypto-agility no-downgrade policy and honest v2.5 PQC audit registry', () => {
     assert.equal(validateEnvelopeNoDowngrade({ protocol: 'zyro-group-envelope-v1' }).allowed, false);
     assert.equal(validateEnvelopeNoDowngrade({ protocol: 'e2ee-ecdh-p256-aes256gcm-v1', envelopeVersion: 1 }).allowed, false);
-    assert.equal(
-      validateEnvelopeNoDowngrade({
-        protocol: 'zyro-hybrid-pq-v3-planned',
-        algorithm: 'HYBRID-X25519-MLKEM768+HKDF-SHA384+AES-256-GCM',
-      }).allowed,
-      false,
-    );
-    assert.equal(CRYPTO_PROFILE_REGISTRY['HYBRID-X25519-MLKEM768+HKDF-SHA384+AES-256-GCM'].implemented, false);
+    // Classical downgrade blocked when PQ_REQUIRED (minSecurityRank = 300)
     assert.equal(
       validateEnvelopeNoDowngrade({
         protocol: 'e2ee-ecdh-p256-aes256gcm-v1',
         algorithm: 'ECDH-P256+HKDF-SHA256+AES-256-GCM',
         envelopeVersion: 2,
+        minSecurityRank: 300,
       }).allowed,
-      true,
+      false,
     );
+    // Unknown/spoofed algorithm rejected
+    assert.equal(
+      validateEnvelopeNoDowngrade({
+        protocol: 'fake-pq',
+        algorithm: 'FAKE-KYBER-9999',
+        envelopeVersion: 3,
+      }).allowed,
+      false,
+    );
+    // v2.5 Hybrid PQC is implemented=true but honestly marked audited=false
+    const pqProfile = CRYPTO_PROFILE_REGISTRY['HYBRID-X25519-MLKEM768+HKDF-SHA384+AES-256-GCM'];
+    assert.equal(pqProfile.implemented, true);
+    assert.equal(pqProfile.audited, false);
     const chosen = negotiateHighestAlgorithm(
       ['HYBRID-X25519-MLKEM768+HKDF-SHA384+AES-256-GCM', 'ECDH-P256+HKDF-SHA256+AES-256-GCM'],
       ['HYBRID-X25519-MLKEM768+HKDF-SHA384+AES-256-GCM', 'ECDH-P256+HKDF-SHA256+AES-256-GCM'],
+      300,
     );
-    assert.equal(chosen?.id, 'ECDH-P256+HKDF-SHA256+AES-256-GCM');
+    assert.equal(chosen?.id, 'HYBRID-X25519-MLKEM768+HKDF-SHA384+AES-256-GCM');
   });
 
   it('builds deterministic collision-free canonical V2.3 group and media AAD strings', () => {
@@ -106,5 +129,86 @@ describe('@zyro/shared', () => {
       '["zyro-media-v2.3","c1","d1","image/png",42]',
     );
     assert.equal(buildMediaWrapAad('c1', 'd1', 'd2'), 'zyro-media-wrap-aad:c1:d1:d2');
+  });
+
+  it('executes real FIPS 203 ML-KEM-768, FIPS 204 ML-DSA-65, and X-Wing hybrid PQC operations', () => {
+    // ML-KEM-768 (FIPS 203)
+    const kemKeys = generateMlKem768KeyPair();
+    assert.equal(kemKeys.publicKey.byteLength, PQC_EXPECTED_LENGTHS.mlKem768PublicKey);
+    const { cipherText, sharedSecret } = encapsulateMlKem768(kemKeys.publicKey);
+    assert.equal(cipherText.byteLength, PQC_EXPECTED_LENGTHS.mlKem768Ciphertext);
+    const recovered = decapsulateMlKem768(cipherText, kemKeys.secretKey);
+    assert.deepEqual(recovered, sharedSecret);
+
+    // Implicit rejection: corrupted ML-KEM ciphertext yields a different shared secret
+    const badCt = new Uint8Array(cipherText);
+    badCt[0] ^= 0xff;
+    const badSecret = decapsulateMlKem768(badCt, kemKeys.secretKey);
+    assert.notDeepEqual(badSecret, sharedSecret);
+
+    // ML-DSA-65 (FIPS 204)
+    const dsaKeys = generateMlDsa65KeyPair();
+    assert.equal(dsaKeys.publicKey.byteLength, PQC_EXPECTED_LENGTHS.mlDsa65PublicKey);
+    const msg = new TextEncoder().encode('ZYRO Connect v2.5 device key announcement');
+    const sig = signMlDsa65(msg, dsaKeys.secretKey);
+    assert.equal(sig.byteLength, PQC_EXPECTED_LENGTHS.mlDsa65Signature);
+    assert.equal(verifyMlDsa65(sig, msg, dsaKeys.publicKey), true);
+    assert.equal(verifyMlDsa65(sig, new TextEncoder().encode('tampered'), dsaKeys.publicKey), false);
+
+    // X-Wing hybrid KEM + HKDF-SHA-384 + AES-256-GCM transcript-bound envelope
+    const xwing = generateXWingKeyPair();
+    const fp = computeHybridFingerprintHex({
+      xwingPublicKey: xwing.publicKey,
+      mlKem768PublicKey: kemKeys.publicKey,
+      mlDsa65PublicKey: dsaKeys.publicKey,
+    });
+    assert.equal(fp.length, 96); // SHA-384 hex
+
+    const ctx = {
+      conversationId: 'conv-pq-1',
+      senderDeviceId: 'dev-a',
+      recipientDeviceId: 'dev-b',
+      profileId: PQC_ALGORITHM_ID,
+      envelopeVersion: 3,
+      clientMessageId: 'msg-pq-1',
+    };
+    const env = encryptHybridEnvelope('Hello PQ World v2.5!', xwing.publicKey, ctx);
+    assert.equal(env.protocol, PQC_PROTOCOL_ID);
+    assert.equal(decryptHybridEnvelope(env, xwing.secretKey, ctx), 'Hello PQ World v2.5!');
+    assert.throws(() =>
+      decryptHybridEnvelope(env, xwing.secretKey, { ...ctx, conversationId: 'conv-wrong' }),
+    );
+  });
+
+  it('encrypts & verifies chunked large files with zero nonce reuse, rejecting reorder/truncation/tamper', () => {
+    const data = new Uint8Array(2500);
+    for (let i = 0; i < data.length; i++) data[i] = i % 251;
+    const ctx = {
+      fileId: 'file-v25-1',
+      conversationId: 'conv-1',
+      senderDeviceId: 'dev-a',
+      encryptionProfile: PQC_ALGORITHM_ID,
+      contentVersion: 1,
+    };
+    const enc = encryptChunkedFile(data, ctx, 1024);
+    assert.equal(enc.chunkCount, 3);
+    const nonces = new Set(enc.chunks.map((c) => c.nonceB64));
+    assert.equal(nonces.size, 3, 'Every chunk MUST have a unique nonce');
+
+    const dec = decryptChunkedFile(enc.chunks, enc.rawDek, enc.baseNonceB64, enc.finalTagSha384, ctx);
+    assert.deepEqual(dec, data);
+
+    // Truncation rejected
+    assert.throws(() =>
+      decryptChunkedFile(enc.chunks.slice(0, 2), enc.rawDek, enc.baseNonceB64, enc.finalTagSha384, ctx),
+    );
+    // Reorder rejected
+    assert.throws(() =>
+      decryptChunkedFile([enc.chunks[1], enc.chunks[0], enc.chunks[2]], enc.rawDek, enc.baseNonceB64, enc.finalTagSha384, ctx),
+    );
+    // Cross-conversation swap rejected
+    assert.throws(() =>
+      decryptChunkedFile(enc.chunks, enc.rawDek, enc.baseNonceB64, enc.finalTagSha384, { ...ctx, conversationId: 'conv-2' }),
+    );
   });
 });

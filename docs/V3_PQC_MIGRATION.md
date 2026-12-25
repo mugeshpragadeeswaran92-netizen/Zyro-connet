@@ -1,26 +1,18 @@
-# ZYRO Connect — V3 Post-Quantum Cryptography (PQC) Migration Architecture
+# ZYRO Connect — V2.4 → V2.5 → V3 Post-Quantum Migration Roadmap
 
-## Honest Status Statement
-**ZYRO Connect V2 is NOT post-quantum secure.** Active V2 traffic uses classical Web Crypto primitives (`ECDH P-256`, `HKDF-SHA-256`, `AES-256-GCM`). No post-quantum security certification is claimed until the V3 hybrid profiles are implemented with audited libraries and independently assessed.
+## 1. Completed in v2.5
+- Added real **MIT-licensed** NIST **FIPS 203 (`ML-KEM-768`)**, NIST **FIPS 204 (`ML-DSA-65`)**, and standardized **`X-Wing` (`X25519 + ML-KEM-768`)** in `packages/shared/src/pqc.ts`.
+- Verified real 3-party **RFC 9420 MLS** (`ts-mls@2.0.1` `MLS_256_XWING_AES256GCM_SHA256_MLDSA65`) group lifecycle with forward secrecy, member removal exclusion, replay rejection, and post-compromise recovery (PCS).
+- Added additive Prisma migration `20261225300000_v25_pqc_zero_knowledge` (zero drops, zero renames, zero data loss).
+- Added dual-signature migration proof (`ecdsaMigrationSigB64` + `mlDsaSigB64`) linking existing v2.4 ECDSA P-256 device identities to new v2.5 PQ identities without silent substitution.
+- Enforced fail-closed `HYBRID_PQ_REQUIRED` (`minSecurityRank = 300`) conversation policies in `messaging.service.ts`.
 
-## V2 Crypto-Agile Foundation (Implemented)
-The shared registry in `packages/shared/src/crypto-agility.ts` and Prisma schema (`Message.envelopeVersion`, `Message.algorithm`, `Message.keyId`, `MediaAttachment.envelopeVersion`, `MediaAttachment.algorithm`) allow replacing cryptographic primitives without rebuilding messaging, storage, or routing infrastructure:
+## 2. Preserved Legacy Compatibility
+Existing v2.4 conversations default to `CLASSICAL_V2` (`minSecurityRank = 200`) until explicitly upgraded, ensuring zero disruption to existing Android, iOS, and web clients and historical messages.
 
-| Profile ID | Envelope Version | Status | Implemented | KEM / Wrap | KDF | AEAD / Sig |
-| --- | --- | --- | --- | --- | --- | --- |
-| `ECDH-P256+HKDF-SHA256+AES-256-GCM` | `2` | `ACTIVE_V2` | **Yes** | ECDH P-256 | HKDF-SHA-256 | AES-256-GCM |
-| `SENDER-KEY-P256+HKDF-SHA256+AES-256-GCM` | `2` | `ACTIVE_V2` | **Yes** | ECDH P-256 wrap | HKDF-SHA-256 | AES-256-GCM |
-| `MEDIA-AES-256-GCM+ECDH-P256-WRAP` | `2` | `ACTIVE_V2` | **Yes** | ECDH P-256 wrap | HKDF-SHA-256 | AES-256-GCM |
-| `HYBRID-X25519-MLKEM768+HKDF-SHA384+AES-256-GCM` | `3` | `PLANNED_V3_PQC` | **No** | X25519 + ML-KEM-768 | HKDF-SHA-384 | AES-256-GCM |
-| `ML-DSA-65-DETACHED-SIGNATURE` | `3` | `PLANNED_V3_PQC` | **No** | — | — | ML-DSA-65 |
-
-## No-Downgrade Enforcement
-- Both client and backend reject deprecated protocols (`zyro-group-envelope-v1`, `plaintext`, `none`, `rc4`, `aes-128-ecb`) and `envelopeVersion < 2`.
-- Backend rejects unimplemented V3 PQC algorithm identifiers so clients cannot spoof PQ headers before libraries are deployed.
-- `negotiateHighestAlgorithm()` selects the highest mutually supported *implemented* algorithm without silent downgrade.
-
-## Planned V3 Migration Steps
-1. Integrate an audited hybrid PQ library supporting **ML-KEM-768** (FIPS 203) + **X25519** and **ML-DSA-65** (FIPS 204) (e.g. `liboqs` WASM / native bindings or PQ-ready MLS implementation).
-2. Add PQ public key columns (`pqKemKeyPub`, `pqSigKeyPub`) alongside existing device keys in `Device`.
-3. Flip `implemented: true` only after interop, negative downgrade, and independent cryptographic review tests pass.
-4. Migrate devices progressively with explicit key-change notifications; never downgrade a PQ-capable pair back to classical-only silently.
+## 3. Remaining V3 Steps Before Strong Production Claims
+1. **Cross-platform native mobile PQC & MLS:** Integrate compiled Rust `openmls` + FIPS 203/204 via UniFFI / Flutter FFI on Android & iOS (blocked in this VM by Maven Central HTTP 429 and lack of macOS/Xcode).
+2. **Independent cryptographic audit:** Commission external review of `packages/shared/src/pqc.ts`, `ts-mls` integration, key transparency proofs, and chunked file AEAD.
+3. **Wire browser UI MLS state persistence:** Persist encrypted `ts-mls` client state inside non-extractable IndexedDB / Web Crypto wrappers for interactive web group sessions.
+4. **Web refresh-token cookie migration:** Move web refresh tokens fully behind `HttpOnly; Secure; SameSite=Lax` cookies with CSRF double-submit protection alongside Bearer tokens for mobile clients.
+5. **External transparency witness:** Periodically anchor `KeyTransparencyLog` SHA-384 head hashes outside the primary PostgreSQL database.

@@ -803,15 +803,48 @@ export class MessagingService {
       if (params.isEncrypted === false) {
         throw new BadRequestException('Private conversations require end-to-end encrypted messages (isEncrypted must be true).');
       }
+      const policy = await this.prisma.conversationSecurityPolicy.findUnique({
+        where: { conversationId: params.conversationId },
+      });
+      const minSecurityRank = policy?.minSecurityRank ?? 200;
       const effectiveProto =
         params.protocol || (conv.type === ConversationType.DIRECT ? DIRECT_E2EE_PROTOCOL : GROUP_E2EE_PROTOCOL);
+      const isPqProto =
+        effectiveProto === 'zyro-hybrid-xwing-hkdf384-aes256gcm-v2.5' ||
+        effectiveProto === 'MLS_256_XWING_AES256GCM_SHA256_MLDSA65';
+      const effectiveAlg =
+        params.algorithm ||
+        (effectiveProto === 'zyro-hybrid-xwing-hkdf384-aes256gcm-v2.5'
+          ? 'HYBRID-X25519-MLKEM768+HKDF-SHA384+AES-256-GCM'
+          : effectiveProto === 'MLS_256_XWING_AES256GCM_SHA256_MLDSA65'
+            ? 'MLS-256-XWING-AES256GCM-MLDSA65'
+            : conv.type === ConversationType.DIRECT
+              ? 'ECDH-P256+HKDF-SHA256+AES-256-GCM'
+              : 'SENDER-KEY-P256+HKDF-SHA256+AES-256-GCM');
+
       const check = validateEnvelopeNoDowngrade({
         protocol: effectiveProto,
-        algorithm: params.algorithm,
+        algorithm: effectiveAlg,
         envelopeVersion: params.envelopeVersion,
-        minSecurityRank: 200,
+        minSecurityRank,
       });
+      if (params.algorithm && !isPqProto && params.algorithm.includes('MLKEM')) {
+        throw new BadRequestException('Algorithm/protocol mismatch: cannot tag a classical envelope as hybrid PQ.');
+      }
       if (!check.allowed) {
+        if (minSecurityRank >= 300) {
+          await this.prisma.securityMonitorEvent
+            .create({
+              data: {
+                eventType: 'DOWNGRADE_REJECTED',
+                severity: 'HIGH',
+                userId: params.senderId,
+                deviceId: params.senderDeviceId || null,
+                metadata: { conversationId: params.conversationId, attemptedProtocol: effectiveProto, minSecurityRank },
+              },
+            })
+            .catch(() => {});
+        }
         throw new BadRequestException(check.reason || 'Cryptographic envelope rejected by downgrade policy.');
       }
       if (params.protocol && FORBIDDEN_LEGACY_PROTOCOLS.includes(params.protocol.toLowerCase())) {
@@ -824,13 +857,13 @@ export class MessagingService {
       }
 
       if (conv.type === ConversationType.DIRECT) {
-        if (params.protocol && params.protocol !== DIRECT_E2EE_PROTOCOL) {
-          throw new BadRequestException(`Direct conversations must use protocol "${DIRECT_E2EE_PROTOCOL}".`);
+        if (params.protocol && params.protocol !== DIRECT_E2EE_PROTOCOL && !isPqProto) {
+          throw new BadRequestException(`Direct conversations must use "${DIRECT_E2EE_PROTOCOL}" or a v2.5 hybrid PQ protocol.`);
         }
       } else {
-        if (params.protocol !== GROUP_E2EE_PROTOCOL) {
+        if (params.protocol !== GROUP_E2EE_PROTOCOL && !isPqProto) {
           throw new BadRequestException(
-            `Group conversations must use protocol "${GROUP_E2EE_PROTOCOL}" with distributed sender-key envelopes.`,
+            `Group conversations must use "${GROUP_E2EE_PROTOCOL}" or "${'MLS_256_XWING_AES256GCM_SHA256_MLDSA65'}".`,
           );
         }
         // V2.1 FIX: STRICT epoch equality required — stale or future epochs rejected!

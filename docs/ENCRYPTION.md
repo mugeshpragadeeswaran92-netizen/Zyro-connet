@@ -1,29 +1,51 @@
-# ZYRO Connect — End-to-End Encryption Implementation (v0.2 Phase 1)
+# ZYRO Connect v2.5 — Encryption Architecture & Honest Security Status
 
-## Implemented Protocols
+> **Policy:** Never describe ZYRO Connect as "quantum-proof" or "unbreakable." All v2.5 post-quantum and MLS primitives use vetted MIT-licensed libraries (`@noble/post-quantum@0.8.0`, `@noble/hashes@2.5.1`, `@noble/ciphers@2.5.0`, `ts-mls@2.0.1`) — **implemented and tested, NOT yet independently third-party audited.**
 
-### 1. Direct 1:1 Messaging (`e2ee-ecdh-p256-aes256gcm-v1`)
-1. **Identity Key Generation**: On login/signup in the browser (`apps/web/src/lib/e2ee.ts`), the Web Crypto API generates a P-256 ECDH keypair with `extractable: false` for the private key.
-2. **Hardened Key Storage**: The private key handle is persisted ONLY as a non-extractable `CryptoKey` inside IndexedDB (`zyro_connect_keystore_v2`). Raw private keys are **never** stored in `localStorage` and cannot be exported via `crypto.subtle.exportKey()`. Any legacy v0.1.0 private JWK in `localStorage` is automatically migrated to non-extractable IndexedDB storage and deleted.
-3. **Public Key Distribution**: Only the public JWK (without `d`) is uploaded to PostgreSQL (`Device.identityKeyPub`). Server rejects JWKs containing private parameter `d`.
-4. **Key Agreement & Encryption**: Both peers derive a shared 256-bit key via `ECDH(myPriv, peerPub)` + `HKDF-SHA-256` (salt `zyro-connect:{conversationId}`, info `zyro-dm-aes256gcm-v1`). Every message uses a fresh random 12-byte IV with `AES-256-GCM`.
-5. **Safety Numbers**: Sorted public JWKs are hashed with SHA-256 and formatted into a deterministic 60-digit safety number.
+## Honest Cryptographic Status Table
 
-### 2. Group Messaging (`e2ee-sender-key-v1`)
-- The legacy deterministic conversation-ID-derived fallback (`zyro-group-envelope-v1`) has been **COMPLETELY REMOVED** from both client and backend (backend explicitly rejects it with HTTP 400).
-- Every group conversation tracks a server-side `groupEpoch` integer (starts at `1`).
-- On group send (or after any epoch bump), the sender client generates a **fresh CSPRNG 256-bit AES-GCM sender key**, wraps it individually for every authorized active recipient device via `ECDH P-256 + HKDF-SHA-256 + AES-256-GCM`, and uploads only the wrapped envelopes to `GroupKeyEnvelope`.
-- The server verifies every recipient user is a current group member and every recipient device is active (non-revoked), and **never** sees the plaintext group key.
-- Adding a member, removing a member, or revoking a device increments `groupEpoch`, forcing key rotation so removed members/devices cannot obtain future epoch sender keys.
+| Capability | Standard / Library | Platform Scope | Status |
+| --- | --- | --- | --- |
+| **Hybrid KEM (`X-Wing`)** | `X25519 + ML-KEM-768` (`@noble/post-quantum@0.8.0`) | Shared (`@zyro/shared`), API, Web/Node | **Implemented & Tested — Not Yet Independently Audited** |
+| **Post-Quantum KEM** | NIST FIPS 203 `ML-KEM-768` (`@noble/post-quantum@0.8.0`) | Shared, API, Web/Node | **Implemented & Tested — Not Yet Independently Audited** |
+| **Post-Quantum Signatures** | NIST FIPS 204 `ML-DSA-65` (`@noble/post-quantum@0.8.0`) | Shared, API, Web/Node | **Implemented & Tested — Not Yet Independently Audited** |
+| **Hybrid KDF + AEAD** | `HKDF-SHA-384` + `AES-256-GCM` with canonical transcript AAD | Shared, API, Web/Node | **Implemented & Tested — Not Yet Independently Audited** |
+| **Chunked Large-File AEAD** | Per-chunk monotonic counter nonce + SHA-384 finalization tag | Shared, API (`DriveManifestIntegrity`) | **Implemented & Tested — Not Yet Independently Audited** |
+| **RFC 9420 MLS PQ Group Engine** | `ts-mls@2.0.1` (`MLS_256_XWING_AES256GCM_SHA256_MLDSA65`) | Node ESM verified (3-party FS/PCS/removal/replay) | **Implemented & Tested (ESM) — Not Yet Independently Audited** |
+| **Key Transparency Log** | SHA-384 append-only hash-chained `KeyTransparencyLog` | PostgreSQL + API (`/api/pqc/transparency/verify`) | **Implemented & Tested — Not Yet Independently Audited** |
+| **Conversation PQ No-Downgrade** | `ConversationSecurityPolicy` (`minSecurityRank = 300`) | API (`messaging.service.ts`) | **Implemented & Tested** |
+| **Legacy v2.x Direct / Group / Media** | `ECDH P-256` + `HKDF-SHA-256` + `AES-256-GCM` | Web, Android (`MainActivity.kt`), iOS (`AppDelegate.swift`) | **Active Legacy Compatibility** *(NO FS/PCS on static ECDH)* |
+| **Mobile Native PQC & MLS** | Shared Rust `openmls` + FIPS 203/204 via UniFFI / native plugins | Android / iOS | **Planned** *(current native bridges run classical P-256)* |
+| **Independent 3rd-Party Crypto Audit** | External cryptographer review | All platforms | **Unsupported / Pending** |
 
-### 3. Backend Enforcement
-- Every private conversation (`DIRECT`, `GROUP`, `COMMUNITY_ANNOUNCEMENT`) **strictly rejects** `plaintextContent` and `isEncrypted: false`.
-- Only public broadcast `CHANNEL` feeds may contain unencrypted broadcast text.
+## Architecture Diagram
 
-## Honest Security Boundaries (Important Disclosure)
+```mermaid
+flowchart LR
+  subgraph Client["Client Devices (Web / Node / Mobile)"]
+    A["X-Wing (X25519 + ML-KEM-768)"] --> K["HKDF-SHA-384"]
+    K --> E["AES-256-GCM + Transcript AAD"]
+    S["ML-DSA-65 Identity + Rotation Sig"] --> R["Device Registration / Rotation"]
+    M["ts-mls RFC 9420 TreeKEM (FS + PCS)"] --> E
+    F["Chunked AEAD (Unique Nonce/Chunk + SHA-384 Final Tag)"] --> D["User Google Drive (drive.file / appdata)"]
+  end
 
-- **NOT Signal-Level / Formally Audited MLS**: This implementation uses standard Web Crypto primitives (`ECDH P-256`, `HKDF-SHA-256`, `AES-256-GCM`) with application-layer Sender Keys. It is **NOT** `libsignal` Double Ratchet and **NOT** RFC 9420 MLS (`openmls`). Do not claim Signal-level security or post-compromise forward secrecy until an audited protocol library is integrated.
-- **Browser Keystore Boundary**: Non-extractable IndexedDB keys stop `localStorage` scraping and raw key export, but active same-origin XSS can still invoke Web Crypto operations as a confused deputy until paired with strict CSP and hardware-backed WebAuthn/passkey wrapping.
-- **Encrypted Media (Phase 2 pending)**: Client-side encrypted media byte upload and authenticated access control are scheduled for Phase 2.
-- **Mobile Key Management (Phase 4 pending)**: Flutter Keystore/Keychain integration and mobile E2EE parity are scheduled for Phase 4.
-- **Group Voice/Video Calls**: Signaling is JWT-authenticated and participant-verified over WebSocket; 1:1 WebRTC uses DTLS-SRTP. SFU insertable-streams E2EE for large group calls is **not** claimed.
+  subgraph Server["ZYRO Backend (Zero Plaintext / Zero Keys)"]
+    P["/api/pqc/* + Policy Engine (PQ_REQUIRED=300)"]
+    KT["KeyTransparencyLog (SHA-384 Hash Chain)"]
+    DR["/api/drive/* (OAuth PKCE + 1 GiB FOR UPDATE Quota)"]
+    SEC["Admin Security Dashboard (No Plaintext / No Secrets)"]
+  end
+
+  R --> P
+  P --> KT
+  E --> P
+  D --> DR
+  P --> SEC
+```
+
+## Key Lifecycle & Limitations
+- **No silent key regeneration:** Existing Android, iOS, and v2.5 PQ identities refuse silent overwrite.
+- **No silent key substitution:** Rotating a registered `DevicePqcIdentity` requires a valid `ML-DSA-65` signature from the *previously registered* device key; unauthorized attempts return `403` and log a `CRITICAL` event.
+- **Former group member retention:** Removing a member from MLS/groups cryptographically excludes them from all future epochs and new media keys, but cannot erase previously downloaded plaintext, ciphertext, or keys.
+- **Recovery limitation:** If a user loses *every* authorized device *and* their user-held recovery secret, previously encrypted conversations and backups **cannot** be recovered.

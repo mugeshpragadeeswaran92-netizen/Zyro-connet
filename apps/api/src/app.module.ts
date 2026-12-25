@@ -15,10 +15,12 @@ import { EcosystemController } from './ecosystem/ecosystem.controller';
 import { AdminController } from './admin/admin.controller';
 import { HealthController } from './health/health.controller';
 import { DriveModule } from './drive/drive.module';
+import { PqcModule } from './pqc/pqc.module';
 
 @Module({
   imports: [
     DriveModule,
+    PqcModule,
     JwtModule.registerAsync({
       global: true,
       useFactory: () => ({
