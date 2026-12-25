@@ -1,0 +1,701 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum AdminRole {
+  USER
+  SUPER_ADMIN
+  SECURITY_ADMIN
+  MODERATION_ADMIN
+  SUPPORT_AGENT
+  BUSINESS_VERIFICATION_ADMIN
+  READ_ONLY_ANALYST
+}
+
+enum AccountMode {
+  PERSONAL
+  STUDENT
+  BUSINESS
+}
+
+enum ConversationType {
+  DIRECT
+  GROUP
+  COMMUNITY_ANNOUNCEMENT
+  CHANNEL
+}
+
+enum MemberRole {
+  OWNER
+  ADMIN
+  MEMBER
+}
+
+enum MessageType {
+  TEXT
+  IMAGE
+  VIDEO
+  AUDIO
+  VOICE
+  DOCUMENT
+  CONTACT
+  LOCATION
+  POLL
+  EVENT
+  SYSTEM
+}
+
+enum ReceiptStatus {
+  SENT
+  DELIVERED
+  READ
+}
+
+enum CallType {
+  VOICE
+  VIDEO
+}
+
+enum CallStatus {
+  RINGING
+  ACTIVE
+  ENDED
+  MISSED
+  REJECTED
+}
+
+enum StatusType {
+  TEXT
+  IMAGE
+  VIDEO
+}
+
+enum ReportStatus {
+  OPEN
+  REVIEWING
+  RESOLVED
+  DISMISSED
+}
+
+enum BusinessVerificationStatus {
+  PENDING
+  VERIFIED
+  REJECTED
+}
+
+model User {
+  id                  String      @id @default(uuid())
+  phoneE164           String      @unique
+  countryCode         String      @default("+91")
+  username            String      @unique
+  email               String?     @unique
+  passwordHash        String?
+  twoStepPinHash      String?
+  displayName         String
+  bio                 String      @default("Hey there! I am using ZYRO Connect.")
+  avatarUrl           String?
+  accountMode         AccountMode @default(PERSONAL)
+  role                AdminRole   @default(USER)
+  preferredLocale     String      @default("en")
+  isSuspended         Boolean     @default(false)
+  aiEnabled           Boolean     @default(true)
+  isOnline            Boolean     @default(false)
+  lastSeenAt          DateTime    @default(now())
+  createdAt           DateTime    @default(now())
+  updatedAt           DateTime    @updatedAt
+  deletedAt           DateTime?
+
+  privacySettings     UserPrivacySettings?
+  devices             Device[]
+  sessions            Session[]
+  contactsOwned       Contact[]            @relation("ContactOwner")
+  contactsReferenced  Contact[]            @relation("ContactTarget")
+  blockedUsers        BlockedUser[]        @relation("Blocker")
+  blockedBy           BlockedUser[]        @relation("Blocked")
+  memberships         ConversationMember[]
+  sentMessages        Message[]            @relation("MessageSender")
+  receipts            MessageReceipt[]
+  reactions           MessageReaction[]
+  starredMessages     StarredMessage[]
+  callsInitiated      Call[]               @relation("CallInitiator")
+  statuses            StatusUpdate[]
+  statusViews         StatusView[]
+  statusReactions     StatusReaction[]
+  communitiesOwned    Community[]          @relation("CommunityOwner")
+  channelsOwned       Channel[]            @relation("ChannelOwner")
+  channelFollows      ChannelFollower[]
+  businessProfile     BusinessProfile?
+  studentWorkspaces   StudentWorkspace[]
+  reportsFiled        Report[]             @relation("Reporter")
+  reportsAgainst      Report[]             @relation("ReportedUser")
+  auditLogs           AuditLog[]           @relation("AuditActor")
+  notifications       Notification[]
+  scheduledMessages   ScheduledMessage[]
+  pollVotes           PollVote[]
+
+  @@index([username])
+  @@index([phoneE164])
+  @@index([role])
+}
+
+model UserPrivacySettings {
+  id                     String   @id @default(uuid())
+  userId                 String   @unique
+  user                   User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  profilePhotoVisibility String   @default("EVERYONE") // EVERYONE | CONTACTS | NOBODY
+  onlineStatusVisibility String   @default("EVERYONE")
+  lastSeenVisibility     String   @default("CONTACTS")
+  readReceiptsEnabled    Boolean  @default(true)
+  phoneNumberVisibility  String   @default("CONTACTS")
+  usernameDiscoverable   Boolean  @default(true)
+  statusVisibility       String   @default("CONTACTS")
+  groupInvitePolicy      String   @default("EVERYONE")
+  incomingCallPolicy     String   @default("EVERYONE")
+  silenceUnknownCallers  Boolean  @default(false)
+  showNotificationPreview Boolean @default(false) // Privacy-first default: hide plaintext in push
+  aiDataSharingConsent   Boolean  @default(false) // Explicit consent required
+  updatedAt              DateTime @updatedAt
+}
+
+model OtpChallenge {
+  id          String   @id @default(uuid())
+  phoneE164   String
+  codeHash    String
+  attempts    Int      @default(0)
+  maxAttempts Int      @default(5)
+  expiresAt   DateTime
+  consumedAt  DateTime?
+  createdAt   DateTime @default(now())
+
+  @@index([phoneE164, createdAt])
+}
+
+model Device {
+  id               String   @id @default(uuid())
+  userId           String
+  user             User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  deviceName       String
+  deviceType       String   @default("WEB") // WEB | ANDROID | IOS | DESKTOP
+  identityKeyPub   String   // Public ECDH P-256 JWK (never private key!)
+  signingKeyPub    String?  // Optional public ECDSA signing JWK
+  pushToken        String?
+  isRevoked        Boolean  @default(false)
+  revokedAt        DateTime?
+  lastActiveAt     DateTime @default(now())
+  createdAt        DateTime @default(now())
+
+  sessions         Session[]
+
+  @@index([userId, isRevoked])
+}
+
+model Session {
+  id               String   @id @default(uuid())
+  userId           String
+  user             User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  deviceId         String
+  device           Device   @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  refreshTokenHash String   @unique
+  userAgent        String?
+  ipAddress        String?
+  expiresAt        DateTime
+  revokedAt        DateTime?
+  createdAt        DateTime @default(now())
+
+  @@index([userId])
+  @@index([deviceId])
+}
+
+model DeviceLinkRequest {
+  id           String   @id @default(uuid())
+  token        String   @unique
+  newDeviceName String
+  newDevicePubKey String
+  approvedByUserId String?
+  status       String   @default("PENDING") // PENDING | APPROVED | EXPIRED
+  expiresAt    DateTime
+  createdAt    DateTime @default(now())
+}
+
+model Contact {
+  id            String   @id @default(uuid())
+  ownerId       String
+  owner         User     @relation("ContactOwner", fields: [ownerId], references: [id], onDelete: Cascade)
+  contactUserId String
+  contactUser   User     @relation("ContactTarget", fields: [contactUserId], references: [id], onDelete: Cascade)
+  alias         String?
+  isFavorite    Boolean  @default(false)
+  createdAt     DateTime @default(now())
+
+  @@unique([ownerId, contactUserId])
+}
+
+model BlockedUser {
+  id        String   @id @default(uuid())
+  blockerId String
+  blocker   User     @relation("Blocker", fields: [blockerId], references: [id], onDelete: Cascade)
+  blockedId String
+  blocked   User     @relation("Blocked", fields: [blockedId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
+
+  @@unique([blockerId, blockedId])
+}
+
+model Community {
+  id              String   @id @default(uuid())
+  name            String
+  description     String   @default("")
+  category        String   @default("GENERAL") // COLLEGE | BUSINESS | ORG | CLUB | PUBLIC
+  iconUrl         String?
+  ownerId         String
+  owner           User     @relation("CommunityOwner", fields: [ownerId], references: [id])
+  inviteCode      String   @unique @default(uuid())
+  requireApproval Boolean  @default(false)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  groups          Conversation[]
+}
+
+model Conversation {
+  id                    String           @id @default(uuid())
+  type                  ConversationType @default(DIRECT)
+  title                 String?
+  description           String?
+  iconUrl               String?
+  inviteCode            String?          @unique
+  adminOnlyMessaging    Boolean          @default(false)
+  requireJoinApproval   Boolean          @default(false)
+  maxMembers            Int              @default(1024)
+  disappearingSeconds   Int              @default(0) // 0 = off
+  communityId           String?
+  community             Community?       @relation(fields: [communityId], references: [id], onDelete: SetNull)
+  directKey             String?          @unique // deterministic sorted userId1:userId2 for DIRECT uniqueness
+  createdById           String?
+  createdAt             DateTime         @default(now())
+  updatedAt             DateTime         @updatedAt
+
+  members               ConversationMember[]
+  messages              Message[]
+  calls                 Call[]
+  polls                 Poll[]
+  events                GroupEvent[]
+  scheduledMessages     ScheduledMessage[]
+
+  @@index([type])
+  @@index([updatedAt])
+}
+
+model ConversationMember {
+  id             String       @id @default(uuid())
+  conversationId String
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  userId         String
+  user           User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role           MemberRole   @default(MEMBER)
+  isMuted        Boolean      @default(false)
+  isArchived     Boolean      @default(false)
+  isLocked       Boolean      @default(false)
+  pinHash        String?
+  wallpaper      String?
+  label          String?      // Business conversation label
+  lastReadAt     DateTime?
+  joinedAt       DateTime     @default(now())
+
+  @@unique([conversationId, userId])
+  @@index([userId])
+}
+
+model Message {
+  id                 String       @id @default(uuid())
+  clientMessageId    String       // Idempotency key generated by client
+  conversationId     String
+  conversation       Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  senderId           String
+  sender             User         @relation("MessageSender", fields: [senderId], references: [id], onDelete: Cascade)
+  senderDeviceId     String?
+  type               MessageType  @default(TEXT)
+
+  // E2EE envelope (server NEVER decrypts private messages)
+  isEncrypted        Boolean      @default(true)
+  protocol           String       @default("e2ee-ecdh-p256-aes256gcm-v1")
+  ciphertext         String?      // Base64 encrypted payload for private/group chats
+  iv                 String?      // Base64 12-byte GCM IV
+  keyWrapsJson       String?      // JSON map of deviceId -> wrapped key / ephemeral public key
+  plaintextContent   String?      // ONLY populated for public non-E2EE channels or system events
+
+  replyToMessageId   String?
+  forwardedFromId    String?
+  isPinned           Boolean      @default(false)
+  isViewOnce         Boolean      @default(false)
+  viewedAt           DateTime?
+  editedAt           DateTime?
+  deletedForEveryone Boolean      @default(false)
+  deletedForUserIds  String[]     @default([])
+  expiresAt          DateTime?
+  createdAt          DateTime     @default(now())
+
+  attachments        MediaAttachment[]
+  receipts           MessageReceipt[]
+  reactions          MessageReaction[]
+  starredBy          StarredMessage[]
+
+  @@unique([conversationId, senderId, clientMessageId])
+  @@index([conversationId, createdAt])
+  @@index([expiresAt])
+}
+
+model MessageReceipt {
+  id        String        @id @default(uuid())
+  messageId String
+  message   Message       @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  userId    String
+  user      User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  status    ReceiptStatus @default(SENT)
+  updatedAt DateTime      @updatedAt
+
+  @@unique([messageId, userId])
+  @@index([userId])
+}
+
+model MessageReaction {
+  id        String   @id @default(uuid())
+  messageId String
+  message   Message  @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  emoji     String
+  createdAt DateTime @default(now())
+
+  @@unique([messageId, userId, emoji])
+}
+
+model StarredMessage {
+  id        String   @id @default(uuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  messageId String
+  message   Message  @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
+
+  @@unique([userId, messageId])
+}
+
+model MediaAttachment {
+  id           String   @id @default(uuid())
+  messageId    String?
+  message      Message? @relation(fields: [messageId], references: [id], onDelete: SetNull)
+  ownerId      String
+  fileName     String
+  mimeType     String
+  sizeBytes    Int
+  storageKey   String   @unique
+  isEncrypted  Boolean  @default(true)
+  iv           String?
+  sha256       String?
+  createdAt    DateTime @default(now())
+
+  @@index([ownerId])
+}
+
+model ScheduledMessage {
+  id             String       @id @default(uuid())
+  conversationId String
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  senderId       String
+  sender         User         @relation(fields: [senderId], references: [id], onDelete: Cascade)
+  ciphertext     String
+  iv             String
+  protocol       String       @default("e2ee-ecdh-p256-aes256gcm-v1")
+  sendAt         DateTime
+  dispatchedAt   DateTime?
+  createdAt      DateTime     @default(now())
+
+  @@index([sendAt, dispatchedAt])
+}
+
+model Poll {
+  id             String       @id @default(uuid())
+  conversationId String
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  createdById    String
+  question       String
+  allowMultiple  Boolean      @default(false)
+  createdAt      DateTime     @default(now())
+
+  options        PollOption[]
+}
+
+model PollOption {
+  id     String     @id @default(uuid())
+  pollId String
+  poll   Poll       @relation(fields: [pollId], references: [id], onDelete: Cascade)
+  label  String
+  votes  PollVote[]
+}
+
+model PollVote {
+  id       String     @id @default(uuid())
+  optionId String
+  option   PollOption @relation(fields: [optionId], references: [id], onDelete: Cascade)
+  userId   String
+  user     User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt DateTime  @default(now())
+
+  @@unique([optionId, userId])
+}
+
+model GroupEvent {
+  id             String       @id @default(uuid())
+  conversationId String
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  createdById    String
+  title          String
+  description    String?
+  location       String?
+  startsAt       DateTime
+  createdAt      DateTime     @default(now())
+}
+
+model Call {
+  id              String       @id @default(uuid())
+  conversationId  String
+  conversation    Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  initiatorId     String
+  initiator       User         @relation("CallInitiator", fields: [initiatorId], references: [id])
+  type            CallType     @default(VOICE)
+  status          CallStatus   @default(RINGING)
+  startedAt       DateTime     @default(now())
+  answeredAt      DateTime?
+  endedAt         DateTime?
+  durationSeconds Int          @default(0)
+  participantIds  String[]     @default([])
+
+  @@index([conversationId, startedAt])
+}
+
+model StatusUpdate {
+  id              String     @id @default(uuid())
+  userId          String
+  user            User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type            StatusType @default(TEXT)
+  content         String
+  backgroundColor String?    @default("#0A162E")
+  mediaUrl        String?
+  visibility      String     @default("ALL") // ALL | SELECTED | EXCLUDE
+  visibleToIds    String[]   @default([])
+  excludedIds     String[]   @default([])
+  expiresAt       DateTime
+  createdAt       DateTime   @default(now())
+
+  views           StatusView[]
+  reactions       StatusReaction[]
+
+  @@index([expiresAt])
+  @@index([userId])
+}
+
+model StatusView {
+  id       String       @id @default(uuid())
+  statusId String
+  status   StatusUpdate @relation(fields: [statusId], references: [id], onDelete: Cascade)
+  viewerId String
+  viewer   User         @relation(fields: [viewerId], references: [id], onDelete: Cascade)
+  viewedAt DateTime     @default(now())
+
+  @@unique([statusId, viewerId])
+}
+
+model StatusReaction {
+  id       String       @id @default(uuid())
+  statusId String
+  status   StatusUpdate @relation(fields: [statusId], references: [id], onDelete: Cascade)
+  userId   String
+  user     User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  emoji    String
+  createdAt DateTime    @default(now())
+
+  @@unique([statusId, userId])
+}
+
+model Channel {
+  id          String   @id @default(uuid())
+  handle      String   @unique
+  name        String
+  description String   @default("")
+  category    String   @default("TECH")
+  iconUrl     String?
+  isPublic    Boolean  @default(true)
+  isVerified  Boolean  @default(false)
+  ownerId     String
+  owner       User     @relation("ChannelOwner", fields: [ownerId], references: [id])
+  createdAt   DateTime @default(now())
+
+  followers   ChannelFollower[]
+  posts       ChannelPost[]
+}
+
+model ChannelFollower {
+  id         String   @id @default(uuid())
+  channelId  String
+  channel    Channel  @relation(fields: [channelId], references: [id], onDelete: Cascade)
+  userId     String
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  isMuted    Boolean  @default(false)
+  followedAt DateTime @default(now())
+
+  @@unique([channelId, userId])
+}
+
+model ChannelPost {
+  id         String   @id @default(uuid())
+  channelId  String
+  channel    Channel  @relation(fields: [channelId], references: [id], onDelete: Cascade)
+  content    String
+  mediaUrl   String?
+  isPinned   Boolean  @default(false)
+  viewCount  Int      @default(0)
+  reactions  Json     @default("{}")
+  publishAt  DateTime @default(now())
+  createdAt  DateTime @default(now())
+
+  @@index([channelId, publishAt])
+}
+
+model StudentWorkspace {
+  id          String   @id @default(uuid())
+  userId      String
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  institution String
+  course      String
+  semester    String   @default("1")
+  createdAt   DateTime @default(now())
+
+  tasks       StudentTask[]
+  notes       StudentNote[]
+}
+
+model StudentTask {
+  id          String           @id @default(uuid())
+  workspaceId String
+  workspace   StudentWorkspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  subject     String
+  title       String
+  dueDate     DateTime?
+  isCompleted Boolean          @default(false)
+  createdAt   DateTime         @default(now())
+}
+
+model StudentNote {
+  id          String           @id @default(uuid())
+  workspaceId String
+  workspace   StudentWorkspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  subject     String
+  title       String
+  content     String
+  updatedAt   DateTime         @updatedAt
+  createdAt   DateTime         @default(now())
+}
+
+model BusinessProfile {
+  id                 String                     @id @default(uuid())
+  userId             String                     @unique
+  user               User                       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  businessName       String
+  category           String
+  description        String                     @default("")
+  operatingHours     String                     @default("Mon-Sat 9:00 AM - 7:00 PM")
+  greetingMessage    String?
+  awayMessage        String?
+  website            String?
+  address            String?
+  zyroEcosystemTag   String?                    // Optional future ZYRO Prints adapter ref
+  verificationStatus BusinessVerificationStatus @default(PENDING)
+  createdAt          DateTime                   @default(now())
+  updatedAt          DateTime                   @updatedAt
+
+  products           BusinessProduct[]
+  quickReplies       BusinessQuickReply[]
+}
+
+model BusinessProduct {
+  id          String          @id @default(uuid())
+  businessId  String
+  business    BusinessProfile @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  name        String
+  description String          @default("")
+  priceInr    Float
+  imageUrl    String?
+  inStock     Boolean         @default(true)
+  createdAt   DateTime        @default(now())
+}
+
+model BusinessQuickReply {
+  id         String          @id @default(uuid())
+  businessId String
+  business   BusinessProfile @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  shortcut   String
+  message    String
+  createdAt  DateTime        @default(now())
+
+  @@unique([businessId, shortcut])
+}
+
+model Report {
+  id             String       @id @default(uuid())
+  reporterId     String
+  reporter       User         @relation("Reporter", fields: [reporterId], references: [id])
+  reportedUserId String?
+  reportedUser   User?        @relation("ReportedUser", fields: [reportedUserId], references: [id])
+  targetType     String       // USER | GROUP | CHANNEL | MESSAGE_EVIDENCE | FALSE_POSITIVE_SCAM
+  targetId       String
+  reason         String
+  evidenceNote   String?      // User-explicitly-submitted evidence only
+  status         ReportStatus @default(OPEN)
+  resolutionNote String?
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+
+  @@index([status])
+}
+
+model AuditLog {
+  id          String   @id @default(uuid())
+  actorId     String?
+  actor       User?    @relation("AuditActor", fields: [actorId], references: [id], onDelete: SetNull)
+  action      String
+  entityType  String
+  entityId    String?
+  metadata    Json     @default("{}")
+  prevHash    String?  // Simple hash chain for tamper-evident audit trails
+  entryHash   String
+  createdAt   DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([action])
+}
+
+model FeatureFlag {
+  key         String   @id
+  description String
+  enabled     Boolean  @default(true)
+  updatedAt   DateTime @updatedAt
+}
+
+model Notification {
+  id        String   @id @default(uuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type      String   // MESSAGE | CALL | MENTION | SECURITY | DEVICE_LOGIN | SYSTEM
+  title     String
+  body      String   // Never contains private message plaintext
+  isRead    Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  @@index([userId, isRead])
+}

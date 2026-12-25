@@ -1,0 +1,67 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: zyro-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-zyro}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-zyro_local_dev_password_change_me}
+      POSTGRES_DB: ${POSTGRES_DB:-zyro_connect}
+    ports:
+      - "5432:5432"
+    volumes:
+      - zyro_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-zyro} -d ${POSTGRES_DB:-zyro_connect}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: zyro-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - zyro_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # Optional object storage (S3-compatible) for encrypted media attachments
+  minio:
+    image: minio/minio:latest
+    container_name: zyro-minio
+    restart: unless-stopped
+    profiles: ["media"]
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:-minioadmin_change_me}
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - zyro_minio_data:/data
+
+  # Optional TURN server for WebRTC NAT traversal
+  coturn:
+    image: coturn/coturn:latest
+    container_name: zyro-coturn
+    restart: unless-stopped
+    profiles: ["rtc"]
+    ports:
+      - "3478:3478"
+      - "3478:3478/udp"
+      - "5349:5349"
+    volumes:
+      - ../coturn/turnserver.conf:/etc/coturn/turnserver.conf:ro
+
+volumes:
+  zyro_pg_data:
+  zyro_redis_data:
+  zyro_minio_data:

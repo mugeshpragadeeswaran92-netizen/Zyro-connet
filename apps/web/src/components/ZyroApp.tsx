@@ -1,0 +1,1164 @@
+'use client';
+
+import React, { useEffect, useRef, useState, useCallback } from 'react';
+import { io, Socket } from 'socket.io-client';
+import {
+  MessageSquare,
+  PhoneCall,
+  CircleDot,
+  Users,
+  Sparkles,
+  BookOpen,
+  Settings,
+  Search,
+  Plus,
+  Send,
+  Lock,
+  Phone,
+  Video,
+  Info,
+  ShieldCheck,
+  ShieldAlert,
+  Paperclip,
+  Smile,
+  Mic,
+  MicOff,
+  VideoOff,
+  PhoneOff,
+  MonitorUp,
+  CheckCheck,
+  Check,
+  Reply,
+  Star,
+  Pin,
+  Trash2,
+  Edit3,
+  Copy,
+  X,
+  WifiOff,
+  BarChart3,
+} from 'lucide-react';
+import { analyzeMessageForScam, getLocaleDir, t, type SafetyNumberResult } from '@zyro/shared';
+import { apiFetch, clearAuthSession, getAccessToken, WS_BASE } from '@/lib/api';
+import { computeSafetyNumber, decryptMessage, encryptMessage, getOrCreateIdentityKeyPair } from '@/lib/e2ee';
+import { cacheMessages, enqueueOutbox, getCachedMessages, getDraft, listOutbox, removeFromOutbox, saveDraft } from '@/lib/idb';
+import { AuthScreen } from './AuthScreen';
+import { CallsPanel, CommunitiesPanel, EcosystemModesPanel, SettingsPanel, UpdatesPanel, ZyroAiPanel } from './EcosystemPanels';
+
+type NavTab = 'chats' | 'calls' | 'updates' | 'communities' | 'ai' | 'modes' | 'settings';
+
+export function ZyroApp() {
+  const [currentUser, setCurrentUser] = useState<any>(null);
+  const [authChecked, setAuthChecked] = useState(false);
+  const [activeTab, setActiveTab] = useState<NavTab>('chats');
+  const [theme, setTheme] = useState<'dark' | 'light'>('dark');
+  const [locale, setLocale] = useState('en');
+  const [reducedMotion, setReducedMotion] = useState(false);
+
+  const [conversations, setConversations] = useState<any[]>([]);
+  const [activeConvId, setActiveConvId] = useState<string | null>(null);
+  const [messages, setMessages] = useState<any[]>([]);
+  const [decryptedMap, setDecryptedMap] = useState<Record<string, string>>({});
+  const [composer, setComposer] = useState('');
+  const [replyTo, setReplyTo] = useState<any>(null);
+  const [editingMsg, setEditingMsg] = useState<any>(null);
+  const [searchFilter, setSearchFilter] = useState('');
+  const [msgSearch, setMsgSearch] = useState('');
+  const [showInfoPanel, setShowInfoPanel] = useState(false);
+  const [safetyNumber, setSafetyNumber] = useState<SafetyNumberResult | null>(null);
+  const [typingMap, setTypingMap] = useState<Record<string, string>>({});
+  const [wsConnected, setWsConnected] = useState(false);
+  const [showEmojiPicker, setShowEmojiPicker] = useState(false);
+
+  // Modals
+  const [showNewChat, setShowNewChat] = useState(false);
+  const [userSearchQ, setUserSearchQ] = useState('');
+  const [userSearchResults, setUserSearchResults] = useState<any[]>([]);
+  const [showNewGroup, setShowNewGroup] = useState(false);
+  const [groupTitle, setGroupTitle] = useState('');
+  const [groupMemberIds, setGroupMemberIds] = useState<string[]>([]);
+  const [showPollModal, setShowPollModal] = useState(false);
+  const [pollQuestion, setPollQuestion] = useState('');
+  const [pollOptions, setPollOptions] = useState(['', '']);
+
+  // WebRTC Calling state
+  const [callState, setCallState] = useState<{
+    active: boolean;
+    incoming: boolean;
+    callId?: string;
+    conversationId?: string;
+    peerUserId?: string;
+    peerName?: string;
+    type: 'VOICE' | 'VIDEO';
+    offer?: any;
+    duration: number;
+    muted: boolean;
+    camOff: boolean;
+  } | null>(null);
+
+  const socketRef = useRef<Socket | null>(null);
+  const pcRef = useRef<RTCPeerConnection | null>(null);
+  const localVideoRef = useRef<HTMLVideoElement | null>(null);
+  const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
+  const localStreamRef = useRef<MediaStream | null>(null);
+  const messagesEndRef = useRef<HTMLDivElement | null>(null);
+
+  const activeConv = conversations.find((c) => c.id === activeConvId) || null;
+  const peerMember =
+    activeConv?.type === 'DIRECT'
+      ? activeConv.members?.find((m: any) => m.userId !== currentUser?.id)?.user
+      : null;
+  const peerPubKey = peerMember?.devices?.[0]?.identityKeyPub ?? null;
+
+  // Apply theme & RTL direction
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', theme === 'dark');
+    document.documentElement.dir = getLocaleDir(locale);
+    document.documentElement.classList.toggle('reduced-motion', reducedMotion);
+  }, [theme, locale, reducedMotion]);
+
+  // Register PWA service worker
+  useEffect(() => {
+    if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
+      navigator.serviceWorker.register('/sw.js').catch(() => {});
+    }
+  }, []);
+
+  // Restore session
+  useEffect(() => {
+    const token = getAccessToken();
+    if (!token) {
+      setAuthChecked(true);
+      return;
+    }
+    apiFetch('/users/me')
+      .then((u) => {
+        setCurrentUser(u);
+        setLocale(u.preferredLocale || 'en');
+      })
+      .catch(() => clearAuthSession())
+      .finally(() => setAuthChecked(true));
+  }, []);
+
+  const loadConversations = useCallback(async () => {
+    try {
+      const list = await apiFetch('/conversations');
+      setConversations(list);
+      return list;
+    } catch {
+      return [];
+    }
+  }, []);
+
+  const decryptMessageList = useCallback(
+    async (list: any[], convId: string, pubKey: string | null) => {
+      const entries: Record<string, string> = {};
+      for (const m of list) {
+        if (m.deletedForEveryone) {
+          entries[m.id] = '🚫 This message was deleted';
+        } else if (!m.isEncrypted) {
+          entries[m.id] = m.plaintextContent || '';
+        } else if (m.ciphertext && m.iv) {
+          entries[m.id] = await decryptMessage(m.ciphertext, m.iv, convId, m.protocol, pubKey);
+        }
+      }
+      setDecryptedMap((prev) => ({ ...prev, ...entries }));
+    },
+    [],
+  );
+
+  // Socket.IO connection & offline queue flush
+  useEffect(() => {
+    if (!currentUser) return;
+    loadConversations();
+
+    const socket = io(WS_BASE, {
+      auth: { token: getAccessToken() },
+      transports: ['websocket', 'polling'],
+    });
+    socketRef.current = socket;
+
+    socket.on('connect', async () => {
+      setWsConnected(true);
+      // Flush offline outbox queue
+      const queued = await listOutbox();
+      for (const q of queued) {
+        socket.emit('message:send', q, (ack: any) => {
+          if (ack?.ok) removeFromOutbox(q.clientMessageId);
+        });
+      }
+    });
+
+    socket.on('disconnect', () => setWsConnected(false));
+
+    socket.on('message:new', async (msg: any) => {
+      setConversations((prev) =>
+        prev.map((c) => (c.id === msg.conversationId ? { ...c, lastMessage: msg, updatedAt: msg.createdAt } : c)),
+      );
+      if (msg.conversationId === activeConvId) {
+        setMessages((prev) => (prev.some((p) => p.id === msg.id) ? prev : [...prev, msg]));
+        await decryptMessageList([msg], msg.conversationId, peerPubKey);
+        socket.emit('message:read', { conversationId: msg.conversationId, messageIds: [msg.id] });
+      } else {
+        loadConversations();
+      }
+    });
+
+    socket.on('typing:update', (data: { conversationId: string; userId: string; username: string; isTyping: boolean }) => {
+      if (data.userId === currentUser.id) return;
+      setTypingMap((prev) => {
+        const next = { ...prev };
+        if (data.isTyping) next[data.conversationId] = `@${data.username} is typing...`;
+        else delete next[data.conversationId];
+        return next;
+      });
+    });
+
+    socket.on('presence:update', ({ userId, isOnline, lastSeenAt }: any) => {
+      setConversations((prev) =>
+        prev.map((c) => ({
+          ...c,
+          members: c.members?.map((m: any) =>
+            m.userId === userId ? { ...m, user: { ...m.user, isOnline, lastSeenAt } } : m,
+          ),
+        })),
+      );
+    });
+
+    socket.on('call:incoming', ({ call, offer }: any) => {
+      setCallState({
+        active: true,
+        incoming: true,
+        callId: call.id,
+        conversationId: call.conversationId,
+        peerUserId: call.initiatorId,
+        peerName: call.initiator?.displayName || 'Incoming Call',
+        type: call.type,
+        offer,
+        duration: 0,
+        muted: false,
+        camOff: call.type === 'VOICE',
+      });
+    });
+
+    socket.on('call:answered', async ({ answer }: any) => {
+      if (pcRef.current && answer) {
+        await pcRef.current.setRemoteDescription(new RTCSessionDescription(answer));
+      }
+    });
+
+    socket.on('call:ice', async ({ candidate }: any) => {
+      if (pcRef.current && candidate) {
+        await pcRef.current.addIceCandidate(new RTCIceCandidate(candidate)).catch(() => {});
+      }
+    });
+
+    socket.on('call:ended', () => cleanupCall());
+    socket.on('call:rejected', () => cleanupCall());
+
+    return () => {
+      socket.disconnect();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentUser, activeConvId, peerPubKey]);
+
+  // Call duration timer
+  useEffect(() => {
+    if (!callState?.active || callState.incoming) return;
+    const timer = setInterval(() => {
+      setCallState((prev) => (prev ? { ...prev, duration: prev.duration + 1 } : null));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [callState?.active, callState?.incoming]);
+
+  // Load messages & drafts when switching active conversation
+  useEffect(() => {
+    if (!activeConvId) return;
+    socketRef.current?.emit('conversation:join', { conversationId: activeConvId });
+
+    getDraft(activeConvId).then(setComposer);
+    getCachedMessages(activeConvId).then((cached) => {
+      if (cached.length) {
+        setMessages(cached);
+        decryptMessageList(cached, activeConvId, peerPubKey);
+      }
+    });
+
+    apiFetch(`/conversations/${activeConvId}/messages`)
+      .then(async (list) => {
+        setMessages(list);
+        await cacheMessages(activeConvId, list);
+        await decryptMessageList(list, activeConvId, peerPubKey);
+        await apiFetch(`/conversations/${activeConvId}/read`, { method: 'POST', body: JSON.stringify({}) }).catch(() => {});
+      })
+      .catch(() => {});
+
+    // Compute real Safety Number for 1:1 conversations
+    if (peerPubKey) {
+      getOrCreateIdentityKeyPair().then(async (kp) => {
+        const sn = await computeSafetyNumber(kp.publicJwkString, peerPubKey);
+        setSafetyNumber(sn);
+      });
+    } else {
+      setSafetyNumber(null);
+    }
+  }, [activeConvId, peerPubKey, decryptMessageList]);
+
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: reducedMotion ? 'auto' : 'smooth' });
+  }, [messages.length, reducedMotion]);
+
+  // Username search
+  useEffect(() => {
+    if (userSearchQ.trim().length < 2) {
+      setUserSearchResults([]);
+      return;
+    }
+    const id = setTimeout(() => {
+      apiFetch(`/users/search?q=${encodeURIComponent(userSearchQ)}`).then(setUserSearchResults).catch(() => {});
+    }, 250);
+    return () => clearTimeout(id);
+  }, [userSearchQ]);
+
+  async function handleSendMessage(e: React.FormEvent) {
+    e.preventDefault();
+    if (!composer.trim() || !activeConvId) return;
+
+    const plaintext = composer.trim();
+    const { ciphertext, iv, protocol } = await encryptMessage(plaintext, activeConvId, peerPubKey);
+
+    if (editingMsg) {
+      const updated = await apiFetch(`/conversations/messages/${editingMsg.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ ciphertext, iv }),
+      });
+      setMessages((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
+      setDecryptedMap((prev) => ({ ...prev, [updated.id]: plaintext }));
+      setEditingMsg(null);
+      setComposer('');
+      saveDraft(activeConvId, '');
+      return;
+    }
+
+    const clientMessageId = crypto.randomUUID();
+    const payload = {
+      conversationId: activeConvId,
+      clientMessageId,
+      ciphertext,
+      iv,
+      protocol,
+      type: 'TEXT',
+      replyToMessageId: replyTo?.id,
+    };
+
+    setComposer('');
+    setReplyTo(null);
+    saveDraft(activeConvId, '');
+    socketRef.current?.emit('typing:stop', { conversationId: activeConvId });
+
+    if (wsConnected && socketRef.current) {
+      socketRef.current.emit('message:send', payload, (ack: any) => {
+        if (ack?.ok && ack.message) {
+          setMessages((prev) => (prev.some((p) => p.id === ack.message.id) ? prev : [...prev, ack.message]));
+          setDecryptedMap((prev) => ({ ...prev, [ack.message.id]: plaintext }));
+        }
+      });
+    } else {
+      await enqueueOutbox({ ...payload, createdAt: Date.now() });
+      const res = await apiFetch(`/conversations/${activeConvId}/messages`, {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }).catch(() => null);
+      if (res) {
+        await removeFromOutbox(clientMessageId);
+        setMessages((prev) => [...prev, res]);
+        setDecryptedMap((prev) => ({ ...prev, [res.id]: plaintext }));
+      }
+    }
+  }
+
+  async function handleFileUpload(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file || !activeConvId) return;
+    const form = new FormData();
+    form.append('file', file);
+    form.append('isEncrypted', 'true');
+    const rec = await apiFetch('/ecosystem/media/upload', { method: 'POST', body: form });
+    const desc = `📎 Attachment: ${rec.fileName} (${(rec.sizeBytes / 1024).toFixed(1)} KB)`;
+    const { ciphertext, iv, protocol } = await encryptMessage(desc, activeConvId, peerPubKey);
+    socketRef.current?.emit('message:send', {
+      conversationId: activeConvId,
+      clientMessageId: crypto.randomUUID(),
+      ciphertext,
+      iv,
+      protocol,
+      type: file.type.startsWith('image/') ? 'IMAGE' : file.type.startsWith('video/') ? 'VIDEO' : 'DOCUMENT',
+    });
+  }
+
+  async function startCall(type: 'VOICE' | 'VIDEO') {
+    if (!activeConvId || !peerMember) return;
+    try {
+      const ice = await apiFetch('/rtc/ice-servers');
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: type === 'VIDEO' });
+      localStreamRef.current = stream;
+      if (localVideoRef.current) localVideoRef.current.srcObject = stream;
+
+      const pc = new RTCPeerConnection({ iceServers: ice.iceServers });
+      pcRef.current = pc;
+      stream.getTracks().forEach((track) => pc.addTrack(track, stream));
+
+      pc.ontrack = (evt) => {
+        if (remoteVideoRef.current) remoteVideoRef.current.srcObject = evt.streams[0];
+      };
+
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+
+      socketRef.current?.emit('call:initiate', { conversationId: activeConvId, callType: type, offer }, (ack: any) => {
+        if (ack?.ok && ack.call) {
+          setCallState({
+            active: true,
+            incoming: false,
+            callId: ack.call.id,
+            conversationId: activeConvId,
+            peerUserId: peerMember.id,
+            peerName: peerMember.displayName,
+            type,
+            duration: 0,
+            muted: false,
+            camOff: type === 'VOICE',
+          });
+          pc.onicecandidate = (evt) => {
+            if (evt.candidate) {
+              socketRef.current?.emit('call:ice', { callId: ack.call.id, targetUserId: peerMember.id, candidate: evt.candidate });
+            }
+          };
+        }
+      });
+    } catch (err: any) {
+      alert(`Could not start ${type.toLowerCase()} call: ${err.message}`);
+    }
+  }
+
+  async function acceptIncomingCall() {
+    if (!callState?.callId || !callState.peerUserId) return;
+    const ice = await apiFetch('/rtc/ice-servers');
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: callState.type === 'VIDEO' });
+    localStreamRef.current = stream;
+    if (localVideoRef.current) localVideoRef.current.srcObject = stream;
+
+    const pc = new RTCPeerConnection({ iceServers: ice.iceServers });
+    pcRef.current = pc;
+    stream.getTracks().forEach((track) => pc.addTrack(track, stream));
+    pc.ontrack = (evt) => {
+      if (remoteVideoRef.current) remoteVideoRef.current.srcObject = evt.streams[0];
+    };
+    pc.onicecandidate = (evt) => {
+      if (evt.candidate) {
+        socketRef.current?.emit('call:ice', { callId: callState.callId, targetUserId: callState.peerUserId, candidate: evt.candidate });
+      }
+    };
+    await pc.setRemoteDescription(new RTCSessionDescription(callState.offer));
+    const answer = await pc.createAnswer();
+    await pc.setLocalDescription(answer);
+    socketRef.current?.emit('call:answer', { callId: callState.callId, targetUserId: callState.peerUserId, answer });
+    setCallState((prev) => (prev ? { ...prev, incoming: false } : null));
+  }
+
+  function cleanupCall() {
+    pcRef.current?.close();
+    pcRef.current = null;
+    localStreamRef.current?.getTracks().forEach((tr) => tr.stop());
+    localStreamRef.current = null;
+    setCallState(null);
+  }
+
+  async function toggleScreenShare() {
+    if (!pcRef.current) return;
+    const screenStream = await navigator.mediaDevices.getDisplayMedia({ video: true });
+    const screenTrack = screenStream.getVideoTracks()[0];
+    const sender = pcRef.current.getSenders().find((s) => s.track?.kind === 'video');
+    if (sender) await sender.replaceTrack(screenTrack);
+  }
+
+  if (!authChecked) {
+    return (
+      <div className="min-h-screen flex flex-col items-center justify-center bg-[#040B1A] text-white gap-4">
+        <img src="/zyro-logo.png" alt="ZYRO Connect" className="w-24 h-24 rounded-2xl animate-pulse" />
+        <p className="text-sm text-[#00D4FF] tracking-wide">Connecting Beyond Boundaries...</p>
+      </div>
+    );
+  }
+
+  if (!currentUser) {
+    return <AuthScreen onAuthenticated={(user) => setCurrentUser(user)} />;
+  }
+
+  const filteredConvs = conversations.filter((c) => {
+    if (!searchFilter.trim()) return true;
+    const other = c.members?.find((m: any) => m.userId !== currentUser.id)?.user;
+    const label = c.title || other?.displayName || other?.username || '';
+    return label.toLowerCase().includes(searchFilter.toLowerCase());
+  });
+
+  const visibleMessages = messages.filter((m) => {
+    if (!msgSearch.trim()) return true;
+    const txt = decryptedMap[m.id] || '';
+    return txt.toLowerCase().includes(msgSearch.toLowerCase());
+  });
+
+  const navItems: Array<{ id: NavTab; icon: any; label: string }> = [
+    { id: 'chats', icon: MessageSquare, label: t(locale, 'nav.chats') },
+    { id: 'calls', icon: PhoneCall, label: t(locale, 'nav.calls') },
+    { id: 'updates', icon: CircleDot, label: t(locale, 'nav.updates') },
+    { id: 'communities', icon: Users, label: t(locale, 'nav.communities') },
+    { id: 'ai', icon: Sparkles, label: t(locale, 'nav.ai') },
+    { id: 'modes', icon: BookOpen, label: 'Modes' },
+    { id: 'settings', icon: Settings, label: t(locale, 'nav.settings') },
+  ];
+
+  return (
+    <div className="h-screen w-screen flex flex-col md:flex-row overflow-hidden bg-[var(--bg-app)] text-[var(--text-primary)]">
+      {/* Desktop Navigation Rail */}
+      <aside className="hidden md:flex flex-col items-center justify-between w-16 py-4 bg-[#060E20] border-r border-[#183058] shrink-0">
+        <div className="flex flex-col items-center gap-4">
+          <img src="/zyro-logo.png" alt="ZYRO" className="w-10 h-10 rounded-xl ring-1 ring-[#00A3FF]/40" />
+          <nav className="flex flex-col gap-1.5 mt-2">
+            {navItems.map((item) => {
+              const Icon = item.icon;
+              const active = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  onClick={() => setActiveTab(item.id)}
+                  title={item.label}
+                  className={`w-11 h-11 rounded-xl flex items-center justify-center transition ${
+                    active ? 'bg-[#00A3FF] text-[#040B1A] shadow-md shadow-[#00A3FF]/30' : 'text-[#8EA7CF] hover:bg-[#102040] hover:text-white'
+                  }`}
+                >
+                  <Icon className="w-5 h-5" />
+                </button>
+              );
+            })}
+          </nav>
+        </div>
+        <div className="flex flex-col items-center gap-2">
+          <div
+            className={`w-2.5 h-2.5 rounded-full ${wsConnected ? 'bg-emerald-400' : 'bg-amber-400'}`}
+            title={wsConnected ? 'Connected (WebSocket live)' : 'Offline / reconnecting'}
+          />
+          <button
+            onClick={() => setActiveTab('settings')}
+            title={`@${currentUser.username}`}
+            className="w-9 h-9 rounded-full bg-gradient-to-br from-[#0077CC] to-[#00D4FF] text-xs font-bold text-[#040B1A] flex items-center justify-center"
+          >
+            {(currentUser.displayName || 'Z').slice(0, 1).toUpperCase()}
+          </button>
+        </div>
+      </aside>
+
+      {/* Main Content Area */}
+      <main className="flex-1 flex overflow-hidden pb-16 md:pb-0">
+        {activeTab === 'chats' ? (
+          <>
+            {/* Conversation List Panel */}
+            <section
+              className={`${
+                activeConvId ? 'hidden md:flex' : 'flex'
+              } flex-col w-full md:w-80 lg:w-96 border-r border-[#183058] bg-[var(--bg-surface)] shrink-0`}
+            >
+              <div className="p-4 border-b border-[#183058] space-y-3">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <h1 className="font-bold text-lg tracking-tight flex items-center gap-2">
+                      ZYRO Connect
+                      {!wsConnected && <WifiOff className="w-4 h-4 text-amber-400" />}
+                    </h1>
+                    <p className="text-[11px] text-[#00D4FF]">@{currentUser.username} • E2EE Active</p>
+                  </div>
+                  <div className="flex gap-1.5">
+                    <button
+                      onClick={() => setShowNewGroup(true)}
+                      title="New Group"
+                      className="p-2 rounded-xl bg-[#0F1F3D] border border-[#183058] hover:border-[#00A3FF] text-[#8EA7CF] hover:text-white"
+                    >
+                      <Users className="w-4 h-4" />
+                    </button>
+                    <button
+                      onClick={() => setShowNewChat(true)}
+                      title="New Chat"
+                      className="p-2 rounded-xl bg-[#00A3FF] text-[#040B1A] hover:brightness-110"
+                    >
+                      <Plus className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+                <div className="relative">
+                  <Search className="w-4 h-4 text-[#6F88B0] absolute left-3 top-2.5" />
+                  <input
+                    value={searchFilter}
+                    onChange={(e) => setSearchFilter(e.target.value)}
+                    placeholder={`${t(locale, 'action.search')} conversations...`}
+                    className="w-full bg-[var(--bg-elevated)] border border-[#183058] rounded-xl pl-9 pr-3 py-2 text-xs focus:outline-none focus:border-[#00A3FF]"
+                  />
+                </div>
+              </div>
+
+              <div className="flex-1 overflow-y-auto divide-y divide-[#183058]/50">
+                {filteredConvs.length === 0 ? (
+                  <div className="p-8 text-center text-xs text-[#8EA7CF] space-y-2">
+                    <p>No conversations yet.</p>
+                    <button
+                      onClick={() => setShowNewChat(true)}
+                      className="px-4 py-2 rounded-xl bg-[#00A3FF] text-[#040B1A] font-semibold"
+                    >
+                      Start a Private Chat
+                    </button>
+                  </div>
+                ) : (
+                  filteredConvs.map((c) => {
+                    const other = c.members?.find((m: any) => m.userId !== currentUser.id)?.user;
+                    const title = c.type === 'DIRECT' ? other?.displayName || other?.username : c.title;
+                    const isOnline = c.type === 'DIRECT' && other?.isOnline;
+                    const active = c.id === activeConvId;
+                    return (
+                      <button
+                        key={c.id}
+                        onClick={() => setActiveConvId(c.id)}
+                        className={`w-full p-3.5 flex items-center gap-3 text-left transition ${
+                          active ? 'bg-[#00A3FF]/15 border-l-2 border-[#00A3FF]' : 'hover:bg-[#102040]/50'
+                        }`}
+                      >
+                        <div className="relative shrink-0">
+                          <div className="w-11 h-11 rounded-full bg-gradient-to-br from-[#005A9E] to-[#00A3FF] flex items-center justify-center text-sm font-bold text-white">
+                            {(title || 'Z').slice(0, 1).toUpperCase()}
+                          </div>
+                          {isOnline && <span className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-emerald-400 ring-2 ring-[#081226]" />}
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-sm truncate">{title}</span>
+                            {c.lastMessage && (
+                              <span className="text-[10px] text-[#6F88B0] shrink-0">
+                                {new Date(c.lastMessage.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center justify-between gap-2 mt-0.5">
+                            <span className="text-xs text-[#8EA7CF] truncate">
+                              {typingMap[c.id] || (c.lastMessage ? (c.lastMessage.isEncrypted ? '🔒 Encrypted message' : c.lastMessage.plaintextContent) : 'Tap to start messaging')}
+                            </span>
+                            {c.unreadCount > 0 && (
+                              <span className="px-1.5 py-0.5 rounded-full bg-[#00A3FF] text-[#040B1A] text-[10px] font-bold">
+                                {c.unreadCount}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </section>
+
+            {/* Active Conversation Panel */}
+            <section className={`${activeConvId ? 'flex' : 'hidden md:flex'} flex-1 flex-col min-w-0 bg-[var(--bg-app)]`}>
+              {!activeConv ? (
+                <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
+                  <img src="/zyro-logo.png" alt="ZYRO Connect" className="w-28 h-28 rounded-3xl mb-5 shadow-2xl ring-1 ring-[#00A3FF]/30" />
+                  <h2 className="text-2xl font-bold mb-2">Connect Beyond Boundaries.</h2>
+                  <p className="text-sm text-[#8EA7CF] max-w-md mb-6">
+                    Select a conversation or start a new end-to-end encrypted chat by <code className="text-[#00D4FF]">@username</code> without sharing your phone number.
+                  </p>
+                  <button
+                    onClick={() => setShowNewChat(true)}
+                    className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-[#0077CC] to-[#00A3FF] text-white text-sm font-semibold"
+                  >
+                    + New Encrypted Chat
+                  </button>
+                </div>
+              ) : (
+                <>
+                  {/* Chat Header */}
+                  <header className="px-4 py-3 border-b border-[#183058] bg-[var(--bg-surface)] flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <button onClick={() => setActiveConvId(null)} className="md:hidden text-xs text-[#00A3FF]">←</button>
+                      <div className="w-10 h-10 rounded-full bg-gradient-to-br from-[#005A9E] to-[#00A3FF] flex items-center justify-center text-sm font-bold text-white shrink-0">
+                        {(activeConv.type === 'DIRECT' ? peerMember?.displayName : activeConv.title || 'G')?.slice(0, 1).toUpperCase()}
+                      </div>
+                      <div className="min-w-0">
+                        <div className="font-semibold text-sm truncate flex items-center gap-1.5">
+                          {activeConv.type === 'DIRECT' ? peerMember?.displayName : activeConv.title}
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 flex items-center gap-1">
+                            <Lock className="w-2.5 h-2.5" /> E2EE
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-[#8EA7CF] truncate">
+                          {typingMap[activeConv.id] ||
+                            (activeConv.type === 'DIRECT'
+                              ? `@${peerMember?.username} • ${peerMember?.isOnline ? 'Online' : 'Last seen recently'}`
+                              : `${activeConv.members?.length || 0} members`)}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        value={msgSearch}
+                        onChange={(e) => setMsgSearch(e.target.value)}
+                        placeholder="Search chat..."
+                        className="hidden lg:block bg-[var(--bg-elevated)] border border-[#183058] rounded-lg px-2.5 py-1.5 text-xs w-36 focus:outline-none focus:border-[#00A3FF]"
+                      />
+                      {activeConv.type === 'GROUP' && (
+                        <button onClick={() => setShowPollModal(true)} title="Create Poll" className="p-2 rounded-xl hover:bg-[#102040] text-[#8EA7CF] hover:text-white">
+                          <BarChart3 className="w-4 h-4" />
+                        </button>
+                      )}
+                      {activeConv.type === 'DIRECT' && (
+                        <>
+                          <button onClick={() => startCall('VOICE')} title="Voice Call" className="p-2 rounded-xl hover:bg-[#102040] text-[#00A3FF]">
+                            <Phone className="w-4 h-4" />
+                          </button>
+                          <button onClick={() => startCall('VIDEO')} title="Video Call" className="p-2 rounded-xl hover:bg-[#102040] text-[#00A3FF]">
+                            <Video className="w-4 h-4" />
+                          </button>
+                        </>
+                      )}
+                      <button onClick={() => setShowInfoPanel((v) => !v)} title="Info & Safety Number" className="p-2 rounded-xl hover:bg-[#102040] text-[#8EA7CF] hover:text-white">
+                        <Info className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </header>
+
+                  {/* Messages Feed */}
+                  <div className="flex-1 overflow-y-auto p-4 space-y-3">
+                    <div className="mx-auto max-w-md text-center p-2.5 rounded-xl bg-[#081226]/70 border border-[#183058] text-[11px] text-[#8EA7CF]">
+                      🔒 Messages are encrypted client-side before leaving your device. Server administrators cannot read private message plaintext.
+                    </div>
+
+                    {/* Active Group Polls */}
+                    {activeConv.polls?.map((poll: any) => (
+                      <div key={poll.id} className="max-w-sm mx-auto p-3.5 rounded-2xl bg-[#0A1833] border border-[#183058] space-y-2">
+                        <div className="text-xs font-semibold text-[#00D4FF]">📊 Poll: {poll.question}</div>
+                        {poll.options?.map((opt: any) => (
+                          <button
+                            key={opt.id}
+                            onClick={() => apiFetch(`/conversations/polls/${opt.id}/vote`, { method: 'POST' }).then(loadConversations)}
+                            className="w-full p-2 rounded-lg bg-[#0F1F3D] hover:bg-[#162C54] flex items-center justify-between text-xs"
+                          >
+                            <span>{opt.label}</span>
+                            <span className="text-[#00D4FF] font-mono">{opt.votes?.length || 0}</span>
+                          </button>
+                        ))}
+                      </div>
+                    ))}
+
+                    {visibleMessages.map((m) => {
+                      const mine = m.senderId === currentUser.id;
+                      const text = decryptedMap[m.id] ?? (m.isEncrypted ? 'Decrypting...' : m.plaintextContent || '');
+                      const scam = !mine && !m.deletedForEveryone ? analyzeMessageForScam(text) : null;
+                      const isRead = m.receipts?.some((r: any) => r.status === 'READ' && r.userId !== currentUser.id);
+
+                      return (
+                        <div key={m.id} className={`flex flex-col ${mine ? 'items-end' : 'items-start'} group`}>
+                          <div
+                            style={mine ? { background: 'var(--bubble-out)' } : { background: 'var(--bubble-in)' }}
+                            className={`relative max-w-[78%] sm:max-w-[68%] rounded-2xl px-4 py-2.5 shadow-sm ${
+                              mine ? 'text-white rounded-br-sm' : 'text-[var(--text-primary)] border border-[#183058]/60 rounded-bl-sm'
+                            }`}
+                          >
+                            {activeConv.type !== 'DIRECT' && !mine && (
+                              <div className="text-[10px] font-semibold text-[#00D4FF] mb-0.5">@{m.sender?.username}</div>
+                            )}
+                            {m.isPinned && <div className="text-[10px] text-amber-300 mb-0.5">📌 Pinned</div>}
+                            <p className="text-sm whitespace-pre-wrap break-words">{text}</p>
+
+                            {/* Local Privacy-Preserving Scam Shield Warning */}
+                            {scam && scam.level !== 'SAFE' && (
+                              <div className="mt-2 p-2 rounded-lg bg-amber-500/20 border border-amber-400/40 text-[11px] text-amber-100 flex items-start gap-1.5">
+                                <ShieldAlert className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-300" />
+                                <div>
+                                  <strong>{scam.level === 'HIGH_RISK' ? 'High-Risk Warning' : 'Scam Check'}:</strong>{' '}
+                                  {scam.findings.map((f) => f.label).join(', ')}
+                                  <button
+                                    onClick={() =>
+                                      apiFetch('/users/reports', {
+                                        method: 'POST',
+                                        body: JSON.stringify({ targetType: 'FALSE_POSITIVE_SCAM', targetId: m.id, reason: 'User flagged warning as false positive' }),
+                                      }).then(() => alert('Feedback submitted.'))
+                                    }
+                                    className="block underline text-[10px] text-amber-200 mt-0.5"
+                                  >
+                                    Report false positive
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+
+                            <div className="flex items-center justify-end gap-1.5 mt-1 text-[10px] opacity-75">
+                              {m.editedAt && <span>edited</span>}
+                              <span>{new Date(m.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+                              {mine && (isRead ? <CheckCheck className="w-3.5 h-3.5 text-[#BFE8FF]" /> : <Check className="w-3 h-3" />)}
+                            </div>
+
+                            {m.reactions?.length > 0 && (
+                              <div className="flex gap-1 mt-1">
+                                {m.reactions.map((r: any) => (
+                                  <span key={r.id} className="px-1.5 py-0.5 rounded-full bg-black/30 text-xs">{r.emoji}</span>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+
+                          {/* Hover message actions */}
+                          <div className="opacity-0 group-hover:opacity-100 transition flex gap-1 mt-1 text-[10px] text-[#8EA7CF]">
+                            <button onClick={() => setReplyTo(m)} title="Reply" className="p-1 hover:text-white"><Reply className="w-3.5 h-3.5" /></button>
+                            <button onClick={() => apiFetch(`/conversations/messages/${m.id}/react`, { method: 'POST', body: JSON.stringify({ emoji: '👍' }) }).then(() => apiFetch(`/conversations/${activeConvId}/messages`).then(setMessages))} title="React" className="p-1 hover:text-white">👍</button>
+                            <button onClick={() => navigator.clipboard?.writeText(text)} title="Copy" className="p-1 hover:text-white"><Copy className="w-3.5 h-3.5" /></button>
+                            <button onClick={() => apiFetch(`/conversations/messages/${m.id}/star`, { method: 'POST' })} title="Star" className="p-1 hover:text-amber-300"><Star className="w-3.5 h-3.5" /></button>
+                            <button onClick={() => apiFetch(`/conversations/messages/${m.id}/pin`, { method: 'POST' }).then(() => apiFetch(`/conversations/${activeConvId}/messages`).then(setMessages))} title="Pin" className="p-1 hover:text-white"><Pin className="w-3.5 h-3.5" /></button>
+                            {mine && (
+                              <>
+                                <button onClick={() => { setEditingMsg(m); setComposer(text); }} title="Edit" className="p-1 hover:text-white"><Edit3 className="w-3.5 h-3.5" /></button>
+                                <button
+                                  onClick={() => apiFetch(`/conversations/messages/${m.id}?forEveryone=true`, { method: 'DELETE' }).then(() => {
+                                    setMessages((prev) => prev.map((x) => (x.id === m.id ? { ...x, deletedForEveryone: true } : x)));
+                                    setDecryptedMap((prev) => ({ ...prev, [m.id]: '🚫 This message was deleted' }));
+                                  })}
+                                  title="Delete for everyone"
+                                  className="p-1 hover:text-red-300"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                    <div ref={messagesEndRef} />
+                  </div>
+
+                  {/* Composer */}
+                  <div className="p-3 border-t border-[#183058] bg-[var(--bg-surface)]">
+                    {(replyTo || editingMsg) && (
+                      <div className="mb-2 px-3 py-1.5 rounded-lg bg-[#0F1F3D] border-l-2 border-[#00A3FF] flex items-center justify-between text-xs">
+                        <span className="truncate">{editingMsg ? 'Editing message' : `Replying to: ${decryptedMap[replyTo.id] || 'message'}`}</span>
+                        <button onClick={() => { setReplyTo(null); setEditingMsg(null); setComposer(''); }}><X className="w-3.5 h-3.5" /></button>
+                      </div>
+                    )}
+                    {showEmojiPicker && (
+                      <div className="mb-2 p-2 rounded-xl bg-[#0F1F3D] border border-[#183058] flex flex-wrap gap-2">
+                        {['😀', '🔥', '👍', '❤️', '🙏', '🎉', '🚀', '✅', '😂', '🤝', '💡', '🔒'].map((em) => (
+                          <button key={em} type="button" onClick={() => { setComposer((p) => p + em); setShowEmojiPicker(false); }} className="text-lg hover:scale-125 transition">
+                            {em}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    <form onSubmit={handleSendMessage} className="flex items-center gap-2">
+                      <button type="button" onClick={() => setShowEmojiPicker((v) => !v)} className="p-2.5 rounded-xl text-[#8EA7CF] hover:bg-[#102040] hover:text-white">
+                        <Smile className="w-5 h-5" />
+                      </button>
+                      <label className="p-2.5 rounded-xl text-[#8EA7CF] hover:bg-[#102040] hover:text-white cursor-pointer" title="Upload Encrypted Attachment">
+                        <Paperclip className="w-5 h-5" />
+                        <input type="file" onChange={handleFileUpload} className="hidden" />
+                      </label>
+                      <input
+                        value={composer}
+                        onChange={(e) => {
+                          setComposer(e.target.value);
+                          saveDraft(activeConv.id, e.target.value);
+                          socketRef.current?.emit('typing:start', { conversationId: activeConv.id });
+                        }}
+                        placeholder={t(locale, 'placeholder.message')}
+                        className="flex-1 bg-[var(--bg-elevated)] border border-[#183058] rounded-xl px-4 py-2.5 text-sm focus:outline-none focus:border-[#00A3FF]"
+                      />
+                      <button
+                        type="submit"
+                        disabled={!composer.trim()}
+                        className="p-2.5 rounded-xl bg-gradient-to-r from-[#0077CC] to-[#00A3FF] text-white disabled:opacity-40"
+                        title={t(locale, 'action.send')}
+                      >
+                        <Send className="w-5 h-5" />
+                      </button>
+                    </form>
+                  </div>
+                </>
+              )}
+            </section>
+
+            {/* Collapsible Contact Info & Safety Number Panel */}
+            {showInfoPanel && activeConv && (
+              <aside className="hidden lg:flex flex-col w-80 border-l border-[#183058] bg-[var(--bg-surface)] p-5 space-y-5 overflow-y-auto shrink-0">
+                <div className="flex items-center justify-between">
+                  <h3 className="font-semibold text-sm">Encryption & Info</h3>
+                  <button onClick={() => setShowInfoPanel(false)}><X className="w-4 h-4 text-[#8EA7CF]" /></button>
+                </div>
+                <div className="p-4 rounded-2xl bg-[#0F1F3D] border border-[#183058] space-y-2">
+                  <div className="flex items-center gap-2 text-emerald-300 text-xs font-semibold">
+                    <ShieldCheck className="w-4 h-4" /> Identity Safety Number
+                  </div>
+                  {safetyNumber ? (
+                    <div className="font-mono text-xs tracking-wider text-white leading-relaxed break-words">
+                      {safetyNumber.grouped}
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-[#8EA7CF]">Group conversation envelope active. Peer 60-digit safety numbers appear in 1:1 chats.</p>
+                  )}
+                </div>
+                <div className="space-y-2">
+                  <label className="text-xs font-medium text-[#8EA7CF]">Disappearing Messages Timer</label>
+                  <select
+                    defaultValue={activeConv.disappearingSeconds || 0}
+                    onChange={(e) => apiFetch(`/conversations/${activeConv.id}/settings`, { method: 'PATCH', body: JSON.stringify({ disappearingSeconds: Number(e.target.value) }) })}
+                    className="w-full bg-[#0F1F3D] border border-[#183058] rounded-xl px-3 py-2 text-xs"
+                  >
+                    <option value={0}>Off</option>
+                    <option value={3600}>1 hour</option>
+                    <option value={86400}>24 hours</option>
+                    <option value={604800}>7 days</option>
+                  </select>
+                </div>
+                {peerMember && (
+                  <button
+                    onClick={() => apiFetch(`/users/block/${peerMember.id}`, { method: 'POST' }).then(() => alert(`Blocked @${peerMember.username}`))}
+                    className="w-full py-2 rounded-xl bg-red-500/15 border border-red-500/40 text-red-300 text-xs"
+                  >
+                    Block @{peerMember.username}
+                  </button>
+                )}
+              </aside>
+            )}
+          </>
+        ) : (
+          <div className="flex-1 overflow-y-auto">
+            {activeTab === 'calls' && <CallsPanel />}
+            {activeTab === 'updates' && <UpdatesPanel currentUser={currentUser} />}
+            {activeTab === 'communities' && <CommunitiesPanel />}
+            {activeTab === 'ai' && <ZyroAiPanel />}
+            {activeTab === 'modes' && <EcosystemModesPanel />}
+            {activeTab === 'settings' && (
+              <SettingsPanel
+                currentUser={currentUser}
+                theme={theme}
+                onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+                locale={locale}
+                onChangeLocale={(l) => {
+                  setLocale(l);
+                  apiFetch('/users/me', { method: 'PATCH', body: JSON.stringify({ preferredLocale: l }) }).catch(() => {});
+                }}
+                reducedMotion={reducedMotion}
+                onToggleReducedMotion={() => setReducedMotion((v) => !v)}
+                onLogout={() => {
+                  clearAuthSession();
+                  setCurrentUser(null);
+                }}
+              />
+            )}
+          </div>
+        )}
+      </main>
+
+      {/* Mobile Bottom Navigation */}
+      <nav className="md:hidden fixed bottom-0 inset-x-0 h-16 bg-[#060E20] border-t border-[#183058] flex items-center justify-around px-2 z-30">
+        {navItems.slice(0, 5).map((item) => {
+          const Icon = item.icon;
+          const active = activeTab === item.id;
+          return (
+            <button
+              key={item.id}
+              onClick={() => setActiveTab(item.id)}
+              className={`flex flex-col items-center gap-0.5 text-[10px] ${active ? 'text-[#00D4FF]' : 'text-[#8EA7CF]'}`}
+            >
+              <Icon className="w-5 h-5" />
+              <span>{item.label}</span>
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* Modal: New Direct Chat by @username */}
+      {showNewChat && (
+        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-2xl bg-[#081226] border border-[#183058] p-5 space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="font-bold text-sm">New Private Chat (by @username)</h3>
+              <button onClick={() => setShowNewChat(false)}><X className="w-4 h-4" /></button>
+            </div>
+            <input
+              autoFocus
+              value={userSearchQ}
+              onChange={(e) => setUserSearchQ(e.target.value)}
+              placeholder="Search @username or name..."
+              className="w-full bg-[#0F1F3D] border border-[#183058] rounded-xl px-4 py-2.5 text-sm focus:outline-none focus:border-[#00A3FF]"
+            />
+            <div className="max-h-60 overflow-y-auto space-y-2">
+              {userSearchResults.map((u) => (
+                <button
+                  key={u.id}
+                  onClick={async () => {
+                    const conv = await apiFetch('/conversations/direct', { method: 'POST', body: JSON.stringify({ targetUserId: u.id }) });
+                    await loadConversations();
+                    setActiveConvId(conv.id);
+                    setShowNewChat(false);
+                    setUserSearchQ('');
+                  }}
+                  className="w-full p-3 rounded-xl bg-[#0F1F3D] hover:bg-[#162C54] flex items-center justify-between text-left"
+                >
+                  <div>
+                    <div className="font-semibold text-sm">{u.displayName}</div>
+                    <div className="text-xs text-[#00D4FF]">@{u.username}</div>
+                  </div>
+                  <span className="text-xs text-[#8EA7CF]">Chat →</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: New Group */}
+      {showNewGroup && (
+        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              const conv = await apiFetch('/conversations/group', {
+                method: 'POST',
+                body: JSON.stringify({ title: groupTitle, memberIds: groupMemberIds }),
+              });
+              await loadConversations();
+              setActiveConvId(conv.id);
+              setGroupTitle('');
+              setGroupMemberIds([]);
+              setShowNewGroup(false);
+            }}
+            className="w-full max-w-md rounded-2xl bg-[#081226] border border-[#183058] p-5 space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="font-bold text-sm">Create Group</h3>
+              <button type="button" onClick={() => setShowNewGroup(false)}><X className="w-4 h-4" /></button>
+            </div>
+            <input
+              required
+              value={groupTitle}
+              onChange={(e) => setGroupTitle(e.target.value)}
+              placeholder="Group name"
+              className="w-full bg-[#0F1F3D] border border-[#183058] rounded-xl px-4 py-2.5 text-sm"
+            />
+            <button type="submit" className="w-full py-2.5 rounded-xl bg-[#00A3FF] text-[#040B1A] font-semibold text-sm">
+              Create Group
+            </button>
+          </form>
+        </div>
+      )}
+
+      {/* Modal: Group Poll */}
+      {showPollModal && activeConvId && (
+        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              await apiFetch(`/conversations/${activeConvId}/polls`, {
+                method: 'POST',
+                body: JSON.stringify({ question: pollQuestion, options: pollOptions }),
+              });
+              await loadConversations();
+              setPollQuestion('');
+              setPollOptions(['', '']);
+              setShowPollModal(false);
+            }}
+            className="w-full max-w-md rounded-2xl bg-[#081226] border border-[#183058] p-5 space-y-3"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="font-bold text-sm">Create Poll</h3>
+              <button type="button" onClick={() => setShowPollModal(false)}><X className="w-4 h-4" /></button>
+            </div>
+            <input required value={pollQuestion} onChange={(e) => setPollQuestion(e.target.value)} placeholder="Ask a question..." className="w-full bg-[#0F1F3D] border border-[#183058] rounded-xl px-3 py-2 text-xs" />
+            {pollOptions.map((o, idx) => (
+              <input
+                key={idx}
+                required
+                value={o}
+                onChange={(e) => setPollOptions((p) => p.map((x, i) => (i === idx ? e.target.value : x)))}
+                placeholder={`Option ${idx + 1}`}
+                className="w-full bg-[#0F1F3D] border border-[#183058] rounded-xl px-3 py-2 text-xs"
+              />
+            ))}
+            <button type="submit" className="w-full py-2.5 rounded-xl bg-[#00A3FF] text-[#040B1A] font-semibold text-xs">Publish Poll</button>
+          </form>
+        </div>
+      )}
+
+      {/* Active / Incoming WebRTC Call Overlay */}
+      {callState?.active && (
+        <div className="fixed inset-0 z-50 bg-[#040B1A]/95 flex flex-col items-center justify-center p-6 gap-6 text-white">
+          <img src="/zyro-logo.png" alt="ZYRO Call" className="w-16 h-16 rounded-2xl ring-2 ring-[#00A3FF]" />
+          <div className="text-center">
+            <h3 className="text-2xl font-bold">{callState.peerName}</h3>
+            <p className="text-sm text-[#00D4FF]">
+              {callState.incoming
+                ? `Incoming ${callState.type} Call...`
+                : `${callState.type} Call • ${Math.floor(callState.duration / 60)}:${String(callState.duration % 60).padStart(2, '0')}`}
+            </p>
+          </div>
+          <div className="flex gap-4">
+            <video ref={remoteVideoRef} autoPlay playsInline className="w-64 h-44 rounded-2xl bg-[#0A162E] object-cover border border-[#183058]" />
+            <video ref={localVideoRef} autoPlay muted playsInline className="w-32 h-44 rounded-2xl bg-[#0A162E] object-cover border border-[#183058]" />
+          </div>
+          <div className="flex items-center gap-4">
+            {callState.incoming ? (
+              <>
+                <button onClick={acceptIncomingCall} className="px-6 py-3 rounded-full bg-emerald-500 font-semibold text-sm">Accept</button>
+                <button
+                  onClick={() => {
+                    socketRef.current?.emit('call:reject', { callId: callState.callId, targetUserId: callState.peerUserId });
+                    cleanupCall();
+                  }}
+                  className="px-6 py-3 rounded-full bg-red-500 font-semibold text-sm"
+                >
+                  Reject
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  onClick={() => {
+                    localStreamRef.current?.getAudioTracks().forEach((t) => (t.enabled = !t.enabled));
+                    setCallState((p) => (p ? { ...p, muted: !p.muted } : null));
+                  }}
+                  className="p-3.5 rounded-full bg-[#102040]"
+                >
+                  {callState.muted ? <MicOff className="w-5 h-5" /> : <Mic className="w-5 h-5" />}
+                </button>
+                <button
+                  onClick={() => {
+                    localStreamRef.current?.getVideoTracks().forEach((t) => (t.enabled = !t.enabled));
+                    setCallState((p) => (p ? { ...p, camOff: !p.camOff } : null));
+                  }}
+                  className="p-3.5 rounded-full bg-[#102040]"
+                >
+                  {callState.camOff ? <VideoOff className="w-5 h-5" /> : <Video className="w-5 h-5" />}
+                </button>
+                <button onClick={toggleScreenShare} className="p-3.5 rounded-full bg-[#102040]" title="Share Screen">
+                  <MonitorUp className="w-5 h-5" />
+                </button>
+                <button
+                  onClick={() => {
+                    socketRef.current?.emit('call:end', { callId: callState.callId, conversationId: callState.conversationId });
+                    cleanupCall();
+                  }}
+                  className="p-3.5 rounded-full bg-red-500"
+                >
+                  <PhoneOff className="w-5 h-5" />
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

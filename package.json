@@ -1,0 +1,34 @@
+{
+  "name": "zyro-connect",
+  "version": "0.1.0",
+  "private": true,
+  "description": "ZYRO Connect — Connect Beyond Boundaries. Secure, privacy-first messaging & communication platform.",
+  "packageManager": "pnpm@12.21.0",
+  "engines": {
+    "node": ">=20.0.0",
+    "pnpm": ">=9.0.0"
+  },
+  "scripts": {
+    "infra:up": "docker compose -f infra/docker/docker-compose.yml up -d",
+    "infra:down": "docker compose -f infra/docker/docker-compose.yml down",
+    "infra:logs": "docker compose -f infra/docker/docker-compose.yml logs -f",
+    "build:shared": "pnpm --filter @zyro/shared build",
+    "build:api": "pnpm --filter @zyro/api build",
+    "build:web": "pnpm --filter @zyro/web build",
+    "build:admin": "pnpm --filter @zyro/admin build",
+    "build": "pnpm build:shared && pnpm build:api && pnpm build:web && pnpm build:admin",
+    "dev:api": "pnpm --filter @zyro/api start:dev",
+    "dev:web": "pnpm --filter @zyro/web dev",
+    "dev:admin": "pnpm --filter @zyro/admin dev",
+    "db:generate": "pnpm --filter @zyro/api prisma:generate",
+    "db:migrate": "pnpm --filter @zyro/api prisma:migrate",
+    "db:push": "pnpm --filter @zyro/api prisma:push",
+    "db:seed": "pnpm --filter @zyro/api prisma:seed",
+    "test": "pnpm --filter @zyro/shared test && pnpm --filter @zyro/api test",
+    "test:e2e": "node scripts/test-e2e-messaging.mjs",
+    "export:zip": "bash scripts/export-zip.sh"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.3"
+  }
+}

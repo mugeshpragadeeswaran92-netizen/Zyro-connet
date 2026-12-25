@@ -1,0 +1,63 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg-app: #f4f7fc;
+  --bg-surface: #ffffff;
+  --bg-elevated: #eaf1fb;
+  --border-subtle: #d4e0f2;
+  --text-primary: #0a162e;
+  --text-secondary: #4a6085;
+  --accent: #0091ea;
+  --accent-bright: #00a3ff;
+  --bubble-out: linear-gradient(135deg, #0077cc 0%, #00a3ff 100%);
+  --bubble-in: #ffffff;
+}
+
+.dark {
+  --bg-app: #040b1a;
+  --bg-surface: #081226;
+  --bg-elevated: #0f1f3d;
+  --border-subtle: #183058;
+  --text-primary: #f0f6ff;
+  --text-secondary: #8ea7cf;
+  --accent: #00a3ff;
+  --accent-bright: #00d4ff;
+  --bubble-out: linear-gradient(135deg, #0066cc 0%, #00a3ff 100%);
+  --bubble-in: #102140;
+}
+
+html,
+body {
+  background-color: var(--bg-app);
+  color: var(--text-primary);
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  overflow-x: hidden;
+}
+
+.reduced-motion * {
+  animation-duration: 0.001ms !important;
+  transition-duration: 0.001ms !important;
+}
+
+/* Custom sleek scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(0, 163, 255, 0.28);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(0, 163, 255, 0.5);
+}
+
+.zyro-glass {
+  background: rgba(8, 18, 38, 0.78);
+  backdrop-filter: blur(14px);
+}
