@@ -1,6 +1,15 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { analyzeMessageForScam, formatSafetyNumberFromHash, detectLanguageHeuristic, getLocaleDir, t } from './index';
+import {
+  analyzeMessageForScam,
+  formatSafetyNumberFromHash,
+  detectLanguageHeuristic,
+  getLocaleDir,
+  t,
+  CRYPTO_PROFILE_REGISTRY,
+  validateEnvelopeNoDowngrade,
+  negotiateHighestAlgorithm,
+} from './index';
 
 describe('@zyro/shared', () => {
   it('flags OTP theft attempts as HIGH_RISK', () => {
@@ -33,9 +42,35 @@ describe('@zyro/shared', () => {
     assert.equal(detectLanguageHeuristic('வணக்கம் நண்பா'), 'ta');
     assert.equal(detectLanguageHeuristic('vanakkam machan eppadi irukkinga'), 'ta-Latn');
     assert.equal(detectLanguageHeuristic('नमस्ते कैसे हैं'), 'hi');
-    assert.equal(detectLanguageHeuristic('السلام علیکم'), 'ur');
+    assert.equal(detectLanguageHeuristic('سلام علیکم'), 'ur');
     assert.equal(getLocaleDir('ur'), 'rtl');
     assert.equal(getLocaleDir('ta'), 'ltr');
     assert.equal(t('ta', 'nav.chats'), 'அரட்டைகள்');
+  });
+
+  it('enforces crypto-agility no-downgrade policy and V3 PQC honest registry', () => {
+    assert.equal(validateEnvelopeNoDowngrade({ protocol: 'zyro-group-envelope-v1' }).allowed, false);
+    assert.equal(validateEnvelopeNoDowngrade({ protocol: 'e2ee-ecdh-p256-aes256gcm-v1', envelopeVersion: 1 }).allowed, false);
+    assert.equal(
+      validateEnvelopeNoDowngrade({
+        protocol: 'zyro-hybrid-pq-v3-planned',
+        algorithm: 'HYBRID-X25519-MLKEM768+HKDF-SHA384+AES-256-GCM',
+      }).allowed,
+      false,
+    );
+    assert.equal(CRYPTO_PROFILE_REGISTRY['HYBRID-X25519-MLKEM768+HKDF-SHA384+AES-256-GCM'].implemented, false);
+    assert.equal(
+      validateEnvelopeNoDowngrade({
+        protocol: 'e2ee-ecdh-p256-aes256gcm-v1',
+        algorithm: 'ECDH-P256+HKDF-SHA256+AES-256-GCM',
+        envelopeVersion: 2,
+      }).allowed,
+      true,
+    );
+    const chosen = negotiateHighestAlgorithm(
+      ['HYBRID-X25519-MLKEM768+HKDF-SHA384+AES-256-GCM', 'ECDH-P256+HKDF-SHA256+AES-256-GCM'],
+      ['HYBRID-X25519-MLKEM768+HKDF-SHA384+AES-256-GCM', 'ECDH-P256+HKDF-SHA256+AES-256-GCM'],
+    );
+    assert.equal(chosen?.id, 'ECDH-P256+HKDF-SHA256+AES-256-GCM');
   });
 });

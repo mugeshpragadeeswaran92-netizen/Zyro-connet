@@ -11,6 +11,7 @@ import {
   FORBIDDEN_LEGACY_PROTOCOLS,
   GROUP_E2EE_PROTOCOL,
 } from '../common/config';
+import { validateEnvelopeNoDowngrade } from '@zyro/shared';
 import * as crypto from 'crypto';
 
 const PRIVATE_CONVERSATION_TYPES: ConversationType[] = [
@@ -29,7 +30,7 @@ export class MessagingService {
 
   async listConversations(userId: string) {
     const memberships = await this.prisma.conversationMember.findMany({
-      where: { userId },
+      where: { userId, conversation: { deletedAt: null } },
       include: {
         conversation: {
           include: {
@@ -293,6 +294,12 @@ export class MessagingService {
     return { conversationId, groupEpoch: updated.groupEpoch, removedUserId: targetUserId };
   }
 
+  async logGroupAudit(conversationId: string, actorId: string, action: string, targetUserId?: string, metadata: Record<string, any> = {}) {
+    await this.prisma.groupAuditEvent.create({
+      data: { conversationId, actorId, action, targetUserId: targetUserId ?? null, metadata },
+    });
+  }
+
   async rotateGroupEpoch(conversationId: string, actorUserId: string) {
     const actor = await this.assertMember(conversationId, actorUserId);
     if (actor.conversation.type === ConversationType.DIRECT) {
@@ -303,7 +310,123 @@ export class MessagingService {
       data: { groupEpoch: { increment: 1 } },
       select: { id: true, groupEpoch: true },
     });
+    await this.logGroupAudit(conversationId, actorUserId, 'EPOCH_ROTATED', undefined, { newEpoch: updated.groupEpoch });
     return updated;
+  }
+
+  async updateGroupMemberRole(conversationId: string, actorUserId: string, targetUserId: string, role: MemberRole) {
+    const actor = await this.assertMember(conversationId, actorUserId);
+    if (actor.conversation.type === ConversationType.DIRECT) throw new BadRequestException('Not a group.');
+    if (actor.role !== MemberRole.OWNER && actor.role !== MemberRole.ADMIN) {
+      throw new ForbiddenException('Only group admins or owners can modify member roles.');
+    }
+    if (role === MemberRole.OWNER) {
+      throw new BadRequestException('Use transfer-ownership endpoint to assign OWNER role.');
+    }
+    const target = await this.prisma.conversationMember.findUnique({
+      where: { conversationId_userId: { conversationId, userId: targetUserId } },
+    });
+    if (!target) throw new NotFoundException('Target user is not a member of this group.');
+    if (target.role === MemberRole.OWNER) throw new ForbiddenException('Cannot demote the group owner.');
+    const updated = await this.prisma.conversationMember.update({
+      where: { conversationId_userId: { conversationId, userId: targetUserId } },
+      data: { role },
+    });
+    await this.logGroupAudit(conversationId, actorUserId, 'ROLE_CHANGED', targetUserId, { role });
+    return updated;
+  }
+
+  async transferGroupOwnership(conversationId: string, actorUserId: string, newOwnerUserId: string) {
+    const actor = await this.assertMember(conversationId, actorUserId);
+    if (actor.role !== MemberRole.OWNER) {
+      throw new ForbiddenException('Only the current group owner can transfer ownership.');
+    }
+    const target = await this.prisma.conversationMember.findUnique({
+      where: { conversationId_userId: { conversationId, userId: newOwnerUserId } },
+    });
+    if (!target) throw new NotFoundException('New owner must be an existing member of this group.');
+    await this.prisma.$transaction([
+      this.prisma.conversationMember.update({
+        where: { conversationId_userId: { conversationId, userId: actorUserId } },
+        data: { role: MemberRole.ADMIN },
+      }),
+      this.prisma.conversationMember.update({
+        where: { conversationId_userId: { conversationId, userId: newOwnerUserId } },
+        data: { role: MemberRole.OWNER },
+      }),
+    ]);
+    await this.logGroupAudit(conversationId, actorUserId, 'OWNER_TRANSFERRED', newOwnerUserId);
+    return { conversationId, newOwnerUserId };
+  }
+
+  async regenerateGroupInvite(conversationId: string, actorUserId: string) {
+    const actor = await this.assertMember(conversationId, actorUserId);
+    if (actor.role === MemberRole.MEMBER) {
+      throw new ForbiddenException('Only group admins or owners can regenerate invite links.');
+    }
+    const inviteCode = crypto.randomBytes(12).toString('base64url');
+    const updated = await this.prisma.conversation.update({
+      where: { id: conversationId },
+      data: { inviteCode },
+      select: { id: true, inviteCode: true },
+    });
+    await this.logGroupAudit(conversationId, actorUserId, 'INVITE_REGENERATED');
+    return updated;
+  }
+
+  async joinGroupByInvite(userId: string, inviteCode: string) {
+    const conv = await this.prisma.conversation.findUnique({ where: { inviteCode } });
+    if (!conv || conv.deletedAt) throw new NotFoundException('Invalid or expired invite code.');
+    await this.prisma.conversationMember.upsert({
+      where: { conversationId_userId: { conversationId: conv.id, userId } },
+      update: {},
+      create: { conversationId: conv.id, userId, role: MemberRole.MEMBER },
+    });
+    const updated = await this.prisma.conversation.update({
+      where: { id: conv.id },
+      data: { groupEpoch: { increment: 1 } },
+      select: { id: true, title: true, groupEpoch: true },
+    });
+    await this.logGroupAudit(conv.id, userId, 'MEMBER_ADDED', userId, { via: 'invite_code', newEpoch: updated.groupEpoch });
+    return updated;
+  }
+
+  async deleteGroup(conversationId: string, actorUserId: string) {
+    const actor = await this.assertMember(conversationId, actorUserId);
+    if (actor.role !== MemberRole.OWNER) {
+      throw new ForbiddenException('Only the group owner can delete this group.');
+    }
+    await this.prisma.conversation.update({
+      where: { id: conversationId },
+      data: { deletedAt: new Date(), inviteCode: null },
+    });
+    await this.logGroupAudit(conversationId, actorUserId, 'GROUP_DELETED');
+    return { deleted: true, conversationId };
+  }
+
+  async listGroupAuditEvents(conversationId: string, actorUserId: string) {
+    await this.assertMember(conversationId, actorUserId);
+    return this.prisma.groupAuditEvent.findMany({
+      where: { conversationId },
+      orderBy: { createdAt: 'desc' },
+      take: 100,
+    });
+  }
+
+  async markDelivered(conversationId: string, userId: string, messageIds: string[]) {
+    await this.assertMember(conversationId, userId);
+    const targets = (messageIds || []).slice(0, 100);
+    for (const mid of targets) {
+      const existing = await this.prisma.messageReceipt.findUnique({
+        where: { messageId_userId: { messageId: mid, userId } },
+      });
+      if (!existing) {
+        await this.prisma.messageReceipt.create({
+          data: { messageId: mid, userId, status: ReceiptStatus.DELIVERED },
+        });
+      }
+    }
+    return { deliveredCount: targets.length };
   }
 
   /**
@@ -506,6 +629,9 @@ export class MessagingService {
     type?: MessageType;
     isEncrypted?: boolean;
     protocol?: string;
+    envelopeVersion?: number;
+    algorithm?: string;
+    keyId?: string;
     groupEpoch?: number;
     ciphertext?: string;
     iv?: string;
@@ -517,6 +643,7 @@ export class MessagingService {
   }) {
     const membership = await this.assertMember(params.conversationId, params.senderId);
     const conv = membership.conversation;
+    if (conv.deletedAt) throw new NotFoundException('This conversation has been deleted.');
 
     if (
       conv.adminOnlyMessaging &&
@@ -528,13 +655,24 @@ export class MessagingService {
 
     const isPrivate = this.isPrivateConversation(conv.type);
 
-    // Enforce encrypted-only rules BEFORE idempotency return so policy violations never pass silently
+    // Enforce encrypted-only rules & crypto-agility no-downgrade check
     if (isPrivate) {
       if (params.plaintextContent !== undefined && params.plaintextContent !== null && String(params.plaintextContent).length > 0) {
         throw new BadRequestException('plaintextContent is strictly rejected for private conversations.');
       }
       if (params.isEncrypted === false) {
         throw new BadRequestException('Private conversations require end-to-end encrypted messages (isEncrypted must be true).');
+      }
+      const effectiveProto =
+        params.protocol || (conv.type === ConversationType.DIRECT ? DIRECT_E2EE_PROTOCOL : GROUP_E2EE_PROTOCOL);
+      const check = validateEnvelopeNoDowngrade({
+        protocol: effectiveProto,
+        algorithm: params.algorithm,
+        envelopeVersion: params.envelopeVersion,
+        minSecurityRank: 200,
+      });
+      if (!check.allowed) {
+        throw new BadRequestException(check.reason || 'Cryptographic envelope rejected by downgrade policy.');
       }
       if (params.protocol && FORBIDDEN_LEGACY_PROTOCOLS.includes(params.protocol.toLowerCase())) {
         throw new BadRequestException(
@@ -550,7 +688,6 @@ export class MessagingService {
           throw new BadRequestException(`Direct conversations must use protocol "${DIRECT_E2EE_PROTOCOL}".`);
         }
       } else {
-        // GROUP or COMMUNITY_ANNOUNCEMENT
         if (params.protocol !== GROUP_E2EE_PROTOCOL) {
           throw new BadRequestException(
             `Group conversations must use protocol "${GROUP_E2EE_PROTOCOL}" with distributed sender-key envelopes.`,
@@ -587,6 +724,12 @@ export class MessagingService {
         : isPrivate
           ? GROUP_E2EE_PROTOCOL
           : (params.protocol || 'public-channel-plaintext');
+    const algorithm =
+      conv.type === ConversationType.DIRECT
+        ? (params.algorithm || 'ECDH-P256+HKDF-SHA256+AES-256-GCM')
+        : isPrivate
+          ? (params.algorithm || 'SENDER-KEY-P256+HKDF-SHA256+AES-256-GCM')
+          : 'NONE-PUBLIC-CHANNEL';
 
     const expiresAt =
       conv.disappearingSeconds > 0 ? new Date(Date.now() + conv.disappearingSeconds * 1000) : null;
@@ -599,6 +742,9 @@ export class MessagingService {
         clientMessageId: params.clientMessageId,
         type: params.type ?? MessageType.TEXT,
         isEncrypted,
+        envelopeVersion: params.envelopeVersion ?? 2,
+        algorithm,
+        keyId: params.keyId ?? null,
         protocol,
         groupEpoch: isPrivate && conv.type !== ConversationType.DIRECT ? (params.groupEpoch ?? conv.groupEpoch) : null,
         ciphertext: isEncrypted ? params.ciphertext : null,

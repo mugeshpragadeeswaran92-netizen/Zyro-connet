@@ -42,6 +42,9 @@ class SendMessageDto {
   @IsOptional() @IsEnum(MessageType) type?: MessageType;
   @IsOptional() @IsBoolean() isEncrypted?: boolean;
   @IsOptional() @IsString() protocol?: string;
+  @IsOptional() @IsInt() @Min(1) envelopeVersion?: number;
+  @IsOptional() @IsString() algorithm?: string;
+  @IsOptional() @IsString() keyId?: string;
   @IsOptional() @IsInt() @Min(1) groupEpoch?: number;
   @IsOptional() @IsString() ciphertext?: string;
   @IsOptional() @IsString() iv?: string;
@@ -105,6 +108,50 @@ export class MessagingController {
   @Post(':id/keys/rotate')
   rotateGroupEpoch(@CurrentUser() user: AuthUserPayload, @Param('id') id: string) {
     return this.messaging.rotateGroupEpoch(id, user.sub);
+  }
+
+  @Patch(':id/members/:userId/role')
+  updateMemberRole(
+    @CurrentUser() user: AuthUserPayload,
+    @Param('id') id: string,
+    @Param('userId') targetUserId: string,
+    @Body() body: { role: 'ADMIN' | 'MEMBER' },
+  ) {
+    return this.messaging.updateGroupMemberRole(id, user.sub, targetUserId, body.role);
+  }
+
+  @Post(':id/transfer-ownership')
+  transferOwnership(
+    @CurrentUser() user: AuthUserPayload,
+    @Param('id') id: string,
+    @Body() body: { newOwnerUserId: string },
+  ) {
+    return this.messaging.transferGroupOwnership(id, user.sub, body.newOwnerUserId);
+  }
+
+  @Post(':id/invite/regenerate')
+  regenerateInvite(@CurrentUser() user: AuthUserPayload, @Param('id') id: string) {
+    return this.messaging.regenerateGroupInvite(id, user.sub);
+  }
+
+  @Post('join/:inviteCode')
+  joinByInvite(@CurrentUser() user: AuthUserPayload, @Param('inviteCode') inviteCode: string) {
+    return this.messaging.joinGroupByInvite(user.sub, inviteCode);
+  }
+
+  @Delete(':id')
+  deleteGroup(@CurrentUser() user: AuthUserPayload, @Param('id') id: string) {
+    return this.messaging.deleteGroup(id, user.sub);
+  }
+
+  @Get(':id/audit-events')
+  listGroupAudit(@CurrentUser() user: AuthUserPayload, @Param('id') id: string) {
+    return this.messaging.listGroupAuditEvents(id, user.sub);
+  }
+
+  @Post(':id/delivered')
+  markDelivered(@CurrentUser() user: AuthUserPayload, @Param('id') id: string, @Body() body: { messageIds: string[] }) {
+    return this.messaging.markDelivered(id, user.sub, body.messageIds || []);
   }
 
   @Post(':id/keys/distribute')

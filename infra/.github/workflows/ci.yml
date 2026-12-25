@@ -1,4 +1,4 @@
-name: ZYRO Connect CI
+name: ZYRO Connect V2 CI
 
 on:
   push:
@@ -43,6 +43,44 @@ jobs:
       - run: pnpm db:generate
         env:
           DATABASE_URL: postgresql://zyro:zyro_ci_password@localhost:5432/zyro_connect?schema=public
+      - run: pnpm --filter @zyro/api exec prisma migrate deploy
+        env:
+          DATABASE_URL: postgresql://zyro:zyro_ci_password@localhost:5432/zyro_connect?schema=public
       - run: pnpm build:api
+      - run: pnpm --filter @zyro/api test
       - run: pnpm build:web
       - run: pnpm build:admin
+      - name: Run Live Phase 1 & V2 Security Suites
+        env:
+          DATABASE_URL: postgresql://zyro:zyro_ci_password@localhost:5432/zyro_connect?schema=public
+          REDIS_URL: redis://localhost:6379
+          CORS_ORIGINS: http://localhost:3000,http://localhost:3001
+          DEV_ALLOW_TEST_OTP: "true"
+          NODE_ENV: development
+          PORT: "4000"
+        run: |
+          export JWT_ACCESS_SECRET="$(node -e "console.log(require('crypto').randomBytes(32).toString('hex'))")"
+          export JWT_REFRESH_SECRET="$(node -e "console.log(require('crypto').randomBytes(32).toString('hex'))")"
+          export MFA_ENCRYPTION_KEY="$(node -e "console.log(require('crypto').randomBytes(32).toString('hex'))")"
+          export SEED_ADMIN_EMAIL="admin@zyroconnect.local"
+          export SEED_ADMIN_PASSWORD="$(node -e "console.log(require('crypto').randomBytes(12).toString('base64url') + '!A9')")"
+          pnpm --filter @zyro/api exec ts-node prisma/seed.ts
+          node apps/api/dist/main.js > /tmp/ci-api.log 2>&1 &
+          API_PID=$!
+          trap "kill $API_PID 2>/dev/null || true" EXIT
+          for i in $(seq 1 30); do curl -sf http://localhost:4000/health >/dev/null && break; sleep 0.5; done
+          node scripts/test-phase1-security.mjs
+          node scripts/test-v2-suite.mjs
+
+  flutter-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - working-directory: apps/mobile
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test

@@ -54,6 +54,7 @@ import {
   type RecipientDeviceBundle,
 } from '@/lib/e2ee';
 import { cacheMessages, enqueueOutbox, getCachedMessages, getDraft, listOutbox, removeFromOutbox, saveDraft } from '@/lib/idb';
+import { encryptFileForUpload } from '@/lib/media-crypto';
 import { AuthScreen } from './AuthScreen';
 import { CallsPanel, CommunitiesPanel, EcosystemModesPanel, SettingsPanel, UpdatesPanel, ZyroAiPanel } from './EcosystemPanels';
 
@@ -447,21 +448,26 @@ export function ZyroApp() {
       ciphertext,
       iv,
       protocol,
+      envelopeVersion: 2,
       ...(groupEpoch ? { groupEpoch } : {}),
       type: 'TEXT',
       replyToMessageId: replyTo?.id,
     };
 
-    setComposer('');
-    setReplyTo(null);
-    saveDraft(activeConvId, '');
     socketRef.current?.emit('typing:stop', { conversationId: activeConvId });
 
+    // V2 reliability rule: NEVER clear the composer before server acceptance or durable outbox queue
     if (wsConnected && socketRef.current) {
       socketRef.current.emit('message:send', payload, (ack: any) => {
         if (ack?.ok && ack.message) {
           setMessages((prev) => (prev.some((p) => p.id === ack.message.id) ? prev : [...prev, ack.message]));
           setDecryptedMap((prev) => ({ ...prev, [ack.message.id]: plaintext }));
+          setComposer('');
+          setReplyTo(null);
+          saveDraft(activeConvId, '');
+        } else {
+          // Keep text in composer on rejection so user never loses their message
+          alert(ack?.error || 'Message was not accepted by the server.');
         }
       });
     } else {
@@ -474,6 +480,9 @@ export function ZyroApp() {
         await removeFromOutbox(clientMessageId);
         setMessages((prev) => [...prev, res]);
         setDecryptedMap((prev) => ({ ...prev, [res.id]: plaintext }));
+        setComposer('');
+        setReplyTo(null);
+        saveDraft(activeConvId, '');
       }
     }
   }
@@ -481,11 +490,36 @@ export function ZyroApp() {
   async function handleFileUpload(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     if (!file || !activeConvId) return;
+
+    const recipients: RecipientDeviceBundle[] = [];
+    for (const m of activeConv?.members || []) {
+      for (const d of m.user?.devices || []) {
+        recipients.push({ userId: m.userId, deviceId: d.id, identityKeyPub: d.identityKeyPub });
+      }
+    }
+
+    const encrypted = await encryptFileForUpload(file, activeConvId, recipients);
     const form = new FormData();
-    form.append('file', file);
+    form.append('file', encrypted.encryptedBlob, `${file.name}.enc`);
     form.append('isEncrypted', 'true');
+    form.append('iv', encrypted.iv);
+    form.append('sha256', encrypted.sha256);
+    form.append('conversationId', activeConvId);
+    form.append('originalMimeType', file.type || 'application/octet-stream');
+    form.append('algorithm', 'MEDIA-AES-256-GCM+ECDH-P256-WRAP');
+
     const rec = await apiFetch('/ecosystem/media/upload', { method: 'POST', body: form });
-    const desc = `📎 Attachment: ${rec.fileName} (${(rec.sizeBytes / 1024).toFixed(1)} KB)`;
+    if (encrypted.envelopes.length > 0) {
+      await apiFetch(`/ecosystem/media/${rec.id}/keys`, {
+        method: 'POST',
+        body: JSON.stringify({
+          senderPublicKeyJwk: encrypted.senderPublicKeyJwk,
+          envelopes: encrypted.envelopes,
+        }),
+      });
+    }
+
+    const desc = `📎 Encrypted attachment: ${rec.fileName} (${(rec.sizeBytes / 1024).toFixed(1)} KB)`;
     const { ciphertext, iv, protocol, groupEpoch } = await encryptForActiveConversation(desc);
     socketRef.current?.emit('message:send', {
       conversationId: activeConvId,
@@ -493,6 +527,7 @@ export function ZyroApp() {
       ciphertext,
       iv,
       protocol,
+      envelopeVersion: 2,
       ...(groupEpoch ? { groupEpoch } : {}),
       type: file.type.startsWith('image/') ? 'IMAGE' : file.type.startsWith('video/') ? 'VIDEO' : 'DOCUMENT',
     });

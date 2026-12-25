@@ -1,9 +1,21 @@
-import { Body, Controller, Delete, Get, Param, Post, Query, UseGuards } from '@nestjs/common';
+import {
+  BadRequestException,
+  Body,
+  Controller,
+  Delete,
+  ForbiddenException,
+  Get,
+  NotFoundException,
+  Param,
+  Patch,
+  Post,
+  Query,
+  UseGuards,
+} from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
-import { StatusType } from '@prisma/client';
+import { ConversationType, MemberRole, StatusType } from '@prisma/client';
 import { PrismaService } from '../common/prisma.service';
 import { AuthUserPayload, CurrentUser, JwtAuthGuard } from '../common/auth.guards';
-import { ConversationType, MemberRole } from '@prisma/client';
 
 @ApiTags('Social: Statuses, Communities & Channels')
 @ApiBearerAuth()
@@ -12,11 +24,22 @@ import { ConversationType, MemberRole } from '@prisma/client';
 export class SocialController {
   constructor(private readonly prisma: PrismaService) {}
 
-  // --- Status / Stories (24h expiration) ---
+  private async assertCanViewStatus(statusId: string, userId: string) {
+    const status = await this.prisma.statusUpdate.findUnique({ where: { id: statusId } });
+    if (!status || status.expiresAt <= new Date()) {
+      throw new NotFoundException('Status not found or expired.');
+    }
+    if (status.userId === userId) return status;
+    if (status.visibility === 'ALL') return status;
+    if (status.visibility === 'SELECTED' && status.visibleToIds.includes(userId)) return status;
+    if (status.visibility === 'EXCLUDE' && !status.excludedIds.includes(userId)) return status;
+    throw new ForbiddenException('You do not have permission to view this status.');
+  }
+
+  // --- Status / Stories (24h expiration + backend-enforced privacy) ---
   @Get('statuses')
   async listStatuses(@CurrentUser() user: AuthUserPayload) {
     const now = new Date();
-    // Clean up expired statuses lazily on read (also safe to run in cron)
     await this.prisma.statusUpdate.deleteMany({ where: { expiresAt: { lte: now } } });
 
     return this.prisma.statusUpdate.findMany({
@@ -52,15 +75,19 @@ export class SocialController {
       excludedIds?: string[];
     },
   ) {
+    if (!body.content?.trim() && !body.mediaUrl) {
+      throw new BadRequestException('Status content or mediaUrl is required.');
+    }
+    const vis = ['ALL', 'SELECTED', 'EXCLUDE'].includes(body.visibility || '') ? body.visibility! : 'ALL';
     const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
     return this.prisma.statusUpdate.create({
       data: {
         userId: user.sub,
         type: body.type ?? StatusType.TEXT,
-        content: body.content,
+        content: (body.content || '').trim(),
         backgroundColor: body.backgroundColor ?? '#0A162E',
         mediaUrl: body.mediaUrl,
-        visibility: body.visibility ?? 'ALL',
+        visibility: vis,
         visibleToIds: body.visibleToIds ?? [],
         excludedIds: body.excludedIds ?? [],
         expiresAt,
@@ -71,6 +98,7 @@ export class SocialController {
 
   @Post('statuses/:id/view')
   async viewStatus(@CurrentUser() user: AuthUserPayload, @Param('id') statusId: string) {
+    await this.assertCanViewStatus(statusId, user.sub);
     return this.prisma.statusView.upsert({
       where: { statusId_viewerId: { statusId, viewerId: user.sub } },
       update: { viewedAt: new Date() },
@@ -84,16 +112,19 @@ export class SocialController {
     @Param('id') statusId: string,
     @Body() body: { emoji: string },
   ) {
+    await this.assertCanViewStatus(statusId, user.sub);
+    if (!body.emoji?.trim()) throw new BadRequestException('emoji is required.');
     return this.prisma.statusReaction.upsert({
       where: { statusId_userId: { statusId, userId: user.sub } },
-      update: { emoji: body.emoji },
-      create: { statusId, userId: user.sub, emoji: body.emoji },
+      update: { emoji: body.emoji.trim().slice(0, 8) },
+      create: { statusId, userId: user.sub, emoji: body.emoji.trim().slice(0, 8) },
     });
   }
 
   @Delete('statuses/:id')
   async deleteStatus(@CurrentUser() user: AuthUserPayload, @Param('id') id: string) {
-    await this.prisma.statusUpdate.deleteMany({ where: { id, userId: user.sub } });
+    const res = await this.prisma.statusUpdate.deleteMany({ where: { id, userId: user.sub } });
+    if (res.count === 0) throw new NotFoundException('Status not found or not owned by you.');
     return { deleted: true };
   }
 
@@ -114,17 +145,18 @@ export class SocialController {
     @CurrentUser() user: AuthUserPayload,
     @Body() body: { name: string; description?: string; category?: string; requireApproval?: boolean },
   ) {
+    if (!body.name?.trim()) throw new BadRequestException('Community name is required.');
     return this.prisma.community.create({
       data: {
-        name: body.name,
-        description: body.description ?? '',
+        name: body.name.trim(),
+        description: body.description?.trim() ?? '',
         category: body.category ?? 'GENERAL',
         requireApproval: body.requireApproval ?? false,
         ownerId: user.sub,
         groups: {
           create: {
             type: ConversationType.COMMUNITY_ANNOUNCEMENT,
-            title: `${body.name} Announcements`,
+            title: `${body.name.trim()} Announcements`,
             description: 'Central announcement group for community members.',
             adminOnlyMessaging: true,
             createdById: user.sub,
@@ -134,6 +166,68 @@ export class SocialController {
       },
       include: { groups: true },
     });
+  }
+
+  @Post('communities/:id/join')
+  async requestJoinCommunity(@CurrentUser() user: AuthUserPayload, @Param('id') communityId: string) {
+    const community = await this.prisma.community.findUnique({
+      where: { id: communityId },
+      include: { groups: { where: { type: ConversationType.COMMUNITY_ANNOUNCEMENT }, take: 1 } },
+    });
+    if (!community) throw new NotFoundException('Community not found.');
+    if (community.requireApproval) {
+      return this.prisma.communityJoinRequest.upsert({
+        where: { communityId_userId: { communityId, userId: user.sub } },
+        update: { status: 'PENDING' },
+        create: { communityId, userId: user.sub, status: 'PENDING' },
+      });
+    }
+    const announcementGroup = community.groups[0];
+    if (announcementGroup) {
+      await this.prisma.conversationMember.upsert({
+        where: { conversationId_userId: { conversationId: announcementGroup.id, userId: user.sub } },
+        update: {},
+        create: { conversationId: announcementGroup.id, userId: user.sub, role: MemberRole.MEMBER },
+      });
+    }
+    return { joined: true, communityId };
+  }
+
+  @Get('communities/:id/join-requests')
+  async listJoinRequests(@CurrentUser() user: AuthUserPayload, @Param('id') communityId: string) {
+    const community = await this.prisma.community.findUnique({ where: { id: communityId } });
+    if (!community || community.ownerId !== user.sub) {
+      throw new ForbiddenException('Only the community owner can review join requests.');
+    }
+    return this.prisma.communityJoinRequest.findMany({ where: { communityId, status: 'PENDING' } });
+  }
+
+  @Patch('communities/:id/join-requests/:requestId')
+  async reviewJoinRequest(
+    @CurrentUser() user: AuthUserPayload,
+    @Param('id') communityId: string,
+    @Param('requestId') requestId: string,
+    @Body() body: { status: 'APPROVED' | 'REJECTED' },
+  ) {
+    const community = await this.prisma.community.findUnique({
+      where: { id: communityId },
+      include: { groups: { where: { type: ConversationType.COMMUNITY_ANNOUNCEMENT }, take: 1 } },
+    });
+    if (!community || community.ownerId !== user.sub) {
+      throw new ForbiddenException('Only the community owner can review join requests.');
+    }
+    const updated = await this.prisma.communityJoinRequest.update({
+      where: { id: requestId },
+      data: { status: body.status },
+    });
+    if (body.status === 'APPROVED' && community.groups[0]) {
+      await this.prisma.conversationMember.upsert({
+        where: { conversationId_userId: { conversationId: community.groups[0].id, userId: updated.userId } },
+        update: {},
+        create: { conversationId: community.groups[0].id, userId: updated.userId, role: MemberRole.MEMBER },
+      });
+    }
+    return updated;
   }
 
   // --- Broadcast Channels (explicitly non-E2EE public feeds) ---
@@ -152,7 +246,7 @@ export class SocialController {
       include: {
         _count: { select: { followers: true, posts: true } },
         followers: { where: { userId: user.sub }, select: { id: true } },
-        posts: { orderBy: [{ isPinned: 'desc' }, { publishAt: 'desc' }], take: 5 },
+        posts: { orderBy: [{ isPinned: 'desc' }, { publishAt: 'desc' }], take: 10 },
       },
       orderBy: { createdAt: 'desc' },
     });
@@ -169,7 +263,8 @@ export class SocialController {
     @CurrentUser() user: AuthUserPayload,
     @Body() body: { handle: string; name: string; description?: string; category?: string; isPublic?: boolean },
   ) {
-    const cleanHandle = body.handle.toLowerCase().replace(/[^a-z0-9_]/g, '');
+    const cleanHandle = (body.handle || '').toLowerCase().replace(/[^a-z0-9_]/g, '');
+    if (cleanHandle.length < 3) throw new BadRequestException('Channel handle must be at least 3 characters.');
     return this.prisma.channel.create({
       data: {
         handle: cleanHandle,
@@ -202,8 +297,11 @@ export class SocialController {
     @Param('id') channelId: string,
     @Body() body: { content: string; isPinned?: boolean; publishAt?: string },
   ) {
-    const channel = await this.prisma.channel.findFirst({ where: { id: channelId, ownerId: user.sub } });
-    if (!channel) return { error: 'Only channel owner can publish posts' };
+    const channel = await this.prisma.channel.findUnique({ where: { id: channelId } });
+    if (!channel) throw new NotFoundException('Channel not found.');
+    if (channel.ownerId !== user.sub) {
+      throw new ForbiddenException('Only the channel owner can publish posts.');
+    }
     return this.prisma.channelPost.create({
       data: {
         channelId,
@@ -212,5 +310,20 @@ export class SocialController {
         publishAt: body.publishAt ? new Date(body.publishAt) : new Date(),
       },
     });
+  }
+
+  @Post('channels/posts/:postId/react')
+  async reactChannelPost(
+    @CurrentUser() _user: AuthUserPayload,
+    @Param('postId') postId: string,
+    @Body() body: { emoji: string },
+  ) {
+    const post = await this.prisma.channelPost.findUnique({ where: { id: postId } });
+    if (!post) throw new NotFoundException('Channel post not found.');
+    const reactions = { ...((post.reactions as Record<string, number>) || {}) };
+    const key = (body.emoji || '').trim().slice(0, 8);
+    if (!key) throw new BadRequestException('emoji is required.');
+    reactions[key] = (reactions[key] || 0) + 1;
+    return this.prisma.channelPost.update({ where: { id: postId }, data: { reactions } });
   }
 }

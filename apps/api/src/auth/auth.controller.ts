@@ -60,10 +60,35 @@ class ApproveLinkDto {
   @IsString() token: string;
 }
 
+class RegisterEmailDto {
+  @IsEmail() email: string;
+  @IsString() @MinLength(10) password: string;
+  @IsString() username: string;
+  @IsString() displayName: string;
+  @IsOptional() @IsString() phoneE164?: string;
+  @IsOptional() @IsString() deviceName?: string;
+  @IsOptional() @IsString() deviceType?: string;
+  @IsOptional() @IsString() identityKeyPub?: string;
+}
+
+class ResetRequestDto {
+  @IsEmail() email: string;
+}
+
+class ResetConfirmDto {
+  @IsString() token: string;
+  @IsString() @MinLength(10) newPassword: string;
+}
+
 @ApiTags('Authentication, MFA & Devices')
 @Controller('auth')
 export class AuthController {
   constructor(private readonly auth: AuthService) {}
+
+  @Post('register')
+  register(@Body() dto: RegisterEmailDto) {
+    return this.auth.registerWithEmail(dto);
+  }
 
   @Post('otp/request')
   requestOtp(@Body() dto: RequestOtpDto) {
@@ -78,6 +103,23 @@ export class AuthController {
   @Post('login')
   login(@Body() dto: EmailLoginDto) {
     return this.auth.loginWithEmailPassword(dto.email, dto.password, dto.deviceName, dto.totpCode, dto.backupCode);
+  }
+
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard)
+  @Post('logout')
+  logout(@CurrentUser() user: AuthUserPayload) {
+    return this.auth.logoutSession(user.sub, user.sessionId);
+  }
+
+  @Post('password-reset/request')
+  requestReset(@Body() dto: ResetRequestDto) {
+    return this.auth.requestPasswordReset(dto.email);
+  }
+
+  @Post('password-reset/confirm')
+  confirmReset(@Body() dto: ResetConfirmDto) {
+    return this.auth.confirmPasswordReset(dto.token, dto.newPassword);
   }
 
   @Post('mfa/setup')

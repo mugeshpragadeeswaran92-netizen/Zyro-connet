@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Patch, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Param, Patch, Post, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { AdminRole, BusinessVerificationStatus, ReportStatus } from '@prisma/client';
 import { PrismaService } from '../common/prisma.service';
@@ -224,6 +224,68 @@ export class AdminController {
       orderBy: { createdAt: 'desc' },
       take: 100,
       include: { actor: { select: { id: true, username: true, role: true } } },
+    });
+  }
+
+  @Get('suspicious-activity')
+  async listSuspiciousActivity() {
+    const [lockedUsers, failedLogins] = await Promise.all([
+      this.prisma.user.findMany({
+        where: { OR: [{ failedLoginAttempts: { gte: 3 } }, { lockedUntil: { gt: new Date() } }] },
+        select: { id: true, username: true, failedLoginAttempts: true, lockedUntil: true, isSuspended: true },
+        take: 50,
+      }),
+      this.prisma.auditLog.findMany({
+        where: { action: { in: ['PASSWORD_LOGIN_FAILED', 'ACCOUNT_LOCKED_BRUTE_FORCE'] } },
+        orderBy: { createdAt: 'desc' },
+        take: 50,
+      }),
+    ]);
+    return { lockedUsers, failedLogins };
+  }
+
+  @Get('announcements')
+  async listAnnouncements() {
+    return this.prisma.systemAnnouncement.findMany({ orderBy: { createdAt: 'desc' }, take: 50 });
+  }
+
+  @Roles(AdminRole.SUPER_ADMIN, AdminRole.SECURITY_ADMIN)
+  @Post('announcements')
+  async createAnnouncement(
+    @CurrentUser() actor: AuthUserPayload,
+    @Body() body: { title: string; body: string; severity?: string },
+  ) {
+    const created = await this.prisma.systemAnnouncement.create({
+      data: {
+        title: body.title,
+        body: body.body,
+        severity: body.severity || 'INFO',
+        createdBy: actor.sub,
+      },
+    });
+    await this.audit.log({
+      actorId: actor.sub,
+      action: 'ANNOUNCEMENT_PUBLISHED',
+      entityType: 'SystemAnnouncement',
+      entityId: created.id,
+    });
+    return created;
+  }
+
+  @Get('groups')
+  async listGroupsMetadata() {
+    return this.prisma.conversation.findMany({
+      where: { type: 'GROUP', deletedAt: null },
+      select: {
+        id: true,
+        title: true,
+        groupEpoch: true,
+        adminOnlyMessaging: true,
+        createdAt: true,
+        _count: { select: { members: true, messages: true } },
+      },
+      orderBy: { updatedAt: 'desc' },
+      take: 100,
     });
   }
 }

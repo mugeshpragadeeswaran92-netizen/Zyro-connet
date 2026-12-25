@@ -99,6 +99,11 @@ model User {
   mfaEnabled          Boolean     @default(false)
   mfaSecretEnc        String?
   mfaBackupCodeHashes String[]    @default([])
+  emailVerified       Boolean     @default(false)
+  failedLoginAttempts Int         @default(0)
+  lockedUntil         DateTime?
+  storageQuotaBytes   Int         @default(524288000) // 500 MB default quota
+  storageUsedBytes    Int         @default(0)
   displayName         String
   bio                 String      @default("Hey there! I am using ZYRO Connect.")
   avatarUrl           String?
@@ -138,8 +143,11 @@ model User {
   reportsAgainst      Report[]             @relation("ReportedUser")
   auditLogs           AuditLog[]           @relation("AuditActor")
   notifications       Notification[]
+  notificationPref    NotificationPreference?
   scheduledMessages   ScheduledMessage[]
   pollVotes           PollVote[]
+  aiUsageLogs         AiUsageLog[]
+  passwordResets      PasswordResetToken[]
 
   @@index([username])
   @@index([phoneE164])
@@ -281,12 +289,14 @@ model Conversation {
   community             Community?       @relation(fields: [communityId], references: [id], onDelete: SetNull)
   directKey             String?          @unique // deterministic sorted userId1:userId2 for DIRECT uniqueness
   createdById           String?
+  deletedAt             DateTime?
   createdAt             DateTime         @default(now())
   updatedAt             DateTime         @updatedAt
 
   members               ConversationMember[]
   messages              Message[]
   groupKeyEnvelopes     GroupKeyEnvelope[]
+  groupAuditEvents      GroupAuditEvent[]
   calls                 Call[]
   polls                 Poll[]
   events                GroupEvent[]
@@ -326,8 +336,11 @@ model Message {
   senderDeviceId     String?
   type               MessageType  @default(TEXT)
 
-  // E2EE envelope (server NEVER decrypts private messages)
+  // Crypto-agile E2EE envelope (V2 active + V3 PQC migration fields; server NEVER decrypts private messages)
   isEncrypted        Boolean      @default(true)
+  envelopeVersion    Int          @default(2)
+  algorithm          String       @default("ECDH-P256+HKDF-SHA256+AES-256-GCM")
+  keyId              String?
   protocol           String       @default("e2ee-ecdh-p256-aes256gcm-v1")
   groupEpoch         Int?         // Sender-key epoch used to encrypt GROUP/COMMUNITY_ANNOUNCEMENT messages
   ciphertext         String?      // Base64 encrypted payload for private/group chats
@@ -411,20 +424,121 @@ model StarredMessage {
 }
 
 model MediaAttachment {
-  id           String   @id @default(uuid())
-  messageId    String?
-  message      Message? @relation(fields: [messageId], references: [id], onDelete: SetNull)
-  ownerId      String
-  fileName     String
-  mimeType     String
-  sizeBytes    Int
-  storageKey   String   @unique
-  isEncrypted  Boolean  @default(true)
-  iv           String?
-  sha256       String?
-  createdAt    DateTime @default(now())
+  id              String             @id @default(uuid())
+  messageId       String?
+  message         Message?           @relation(fields: [messageId], references: [id], onDelete: SetNull)
+  conversationId  String?
+  ownerId         String
+  fileName        String
+  mimeType        String
+  sizeBytes       Int
+  storageKey      String             @unique
+  isEncrypted     Boolean            @default(true)
+  envelopeVersion Int                @default(2)
+  algorithm       String             @default("MEDIA-AES-256-GCM+ECDH-P256-WRAP")
+  iv              String?
+  sha256          String?
+  deletedAt       DateTime?
+  createdAt       DateTime           @default(now())
+
+  keyEnvelopes    MediaKeyEnvelope[]
 
   @@index([ownerId])
+  @@index([conversationId])
+}
+
+model MediaKeyEnvelope {
+  id                 String          @id @default(uuid())
+  mediaId            String
+  media              MediaAttachment @relation(fields: [mediaId], references: [id], onDelete: Cascade)
+  senderUserId       String
+  senderDeviceId     String
+  senderPublicKeyJwk String
+  recipientUserId    String
+  recipientDeviceId  String
+  wrappedKey         String
+  wrapIv             String
+  createdAt          DateTime        @default(now())
+
+  @@unique([mediaId, recipientDeviceId])
+  @@index([recipientUserId, recipientDeviceId])
+}
+
+model GroupAuditEvent {
+  id             String       @id @default(uuid())
+  conversationId String
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  actorId        String
+  action         String       // MEMBER_ADDED | MEMBER_REMOVED | ROLE_CHANGED | OWNER_TRANSFERRED | EPOCH_ROTATED | INVITE_REGENERATED | SETTINGS_UPDATED | GROUP_DELETED
+  targetUserId   String?
+  metadata       Json         @default("{}")
+  createdAt      DateTime     @default(now())
+
+  @@index([conversationId, createdAt])
+}
+
+model PasswordResetToken {
+  id        String   @id @default(uuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash String   @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime @default(now())
+
+  @@index([userId])
+}
+
+model NotificationPreference {
+  id                 String   @id @default(uuid())
+  userId             String   @unique
+  user               User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  messagePush        Boolean  @default(true)
+  callPush           Boolean  @default(true)
+  groupPush          Boolean  @default(true)
+  channelPush        Boolean  @default(false)
+  mentionPush        Boolean  @default(true)
+  quietHoursEnabled  Boolean  @default(false)
+  quietHoursStart    String   @default("22:00")
+  quietHoursEnd      String   @default("07:00")
+  soundEnabled       Boolean  @default(true)
+  updatedAt          DateTime @updatedAt
+}
+
+model AiUsageLog {
+  id              String   @id @default(uuid())
+  userId          String
+  user            User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  task            String
+  provider        String
+  inputChars      Int
+  outputChars     Int      @default(0)
+  estimatedCostUsd Float   @default(0)
+  createdAt       DateTime @default(now())
+
+  @@index([userId, createdAt])
+}
+
+model CommunityJoinRequest {
+  id          String   @id @default(uuid())
+  communityId String
+  userId      String
+  status      String   @default("PENDING") // PENDING | APPROVED | REJECTED
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@unique([communityId, userId])
+  @@index([communityId, status])
+}
+
+model SystemAnnouncement {
+  id        String   @id @default(uuid())
+  title     String
+  body      String
+  severity  String   @default("INFO") // INFO | WARNING | SECURITY
+  createdBy String
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
 }
 
 model ScheduledMessage {

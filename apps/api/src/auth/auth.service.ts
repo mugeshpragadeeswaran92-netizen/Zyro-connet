@@ -221,6 +221,119 @@ export class AuthService {
     }
   }
 
+  async registerWithEmail(params: {
+    email: string;
+    password: string;
+    username: string;
+    displayName: string;
+    phoneE164?: string;
+    deviceName?: string;
+    deviceType?: string;
+    identityKeyPub?: string;
+  }) {
+    const email = params.email.trim().toLowerCase();
+    const rawUsername = params.username.toLowerCase().replace(/[^a-z0-9_]/g, '').slice(0, 24);
+    if (rawUsername.length < 3) throw new BadRequestException('Username must be at least 3 alphanumeric characters.');
+    if (!params.password || params.password.length < 10) {
+      throw new BadRequestException('Password must be at least 10 characters long.');
+    }
+
+    const existing = await this.prisma.user.findFirst({
+      where: { OR: [{ email }, { username: rawUsername }] },
+    });
+    if (existing) throw new ConflictException('Email or username is already registered.');
+
+    const phonePlaceholder = params.phoneE164 || `+00${crypto.randomInt(1000000000, 9999999999)}`;
+    const passwordHash = await bcrypt.hash(params.password, 12);
+
+    const user = await this.prisma.user.create({
+      data: {
+        email,
+        passwordHash,
+        username: rawUsername,
+        displayName: params.displayName.trim() || rawUsername,
+        phoneE164: phonePlaceholder,
+        countryCode: '+00',
+        privacySettings: { create: {} },
+        notificationPref: { create: {} },
+      },
+    });
+
+    await this.audit.log({
+      actorId: user.id,
+      action: 'USER_REGISTERED_EMAIL',
+      entityType: 'User',
+      entityId: user.id,
+      metadata: { username: user.username },
+    });
+
+    return this.createDeviceAndSession({
+      user,
+      deviceName: params.deviceName || 'ZYRO Web Client',
+      deviceType: params.deviceType || 'WEB',
+      identityKeyPub: params.identityKeyPub || JSON.stringify({ pending: true }),
+      mfaVerified: false,
+    });
+  }
+
+  async logoutSession(userId: string, sessionId: string) {
+    await this.prisma.session.updateMany({
+      where: { id: sessionId, userId },
+      data: { revokedAt: new Date() },
+    });
+    await this.audit.log({ actorId: userId, action: 'SESSION_LOGOUT', entityType: 'Session', entityId: sessionId });
+    return { loggedOut: true };
+  }
+
+  async requestPasswordReset(email: string) {
+    const normalized = email.trim().toLowerCase();
+    const user = await this.prisma.user.findUnique({ where: { email: normalized } });
+    // Constant-shape response prevents email enumeration
+    if (!user || user.deletedAt) {
+      return { ok: true, message: 'If the email is registered, a password recovery link has been issued.' };
+    }
+    const rawToken = crypto.randomBytes(32).toString('base64url');
+    const tokenHash = sha256(rawToken);
+    const expiresAt = new Date(Date.now() + 30 * 60 * 1000);
+    await this.prisma.passwordResetToken.create({
+      data: { userId: user.id, tokenHash, expiresAt },
+    });
+    await this.audit.log({ actorId: user.id, action: 'PASSWORD_RESET_REQUESTED', entityType: 'User', entityId: user.id });
+
+    return {
+      ok: true,
+      message: 'If the email is registered, a password recovery link has been issued.',
+      // Never return reset token in production API responses
+      ...(this.isDevOtpEnabled ? { devResetToken: rawToken } : {}),
+    };
+  }
+
+  async confirmPasswordReset(token: string, newPassword: string) {
+    if (!newPassword || newPassword.length < 10) {
+      throw new BadRequestException('New password must be at least 10 characters long.');
+    }
+    const tokenHash = sha256(token.trim());
+    const rec = await this.prisma.passwordResetToken.findUnique({ where: { tokenHash } });
+    if (!rec || rec.usedAt || new Date() > rec.expiresAt) {
+      throw new BadRequestException('Password reset token is invalid or expired.');
+    }
+    const passwordHash = await bcrypt.hash(newPassword, 12);
+    await this.prisma.$transaction([
+      this.prisma.user.update({
+        where: { id: rec.userId },
+        data: { passwordHash, failedLoginAttempts: 0, lockedUntil: null },
+      }),
+      this.prisma.passwordResetToken.update({
+        where: { id: rec.id },
+        data: { usedAt: new Date() },
+      }),
+      // Revoke all existing sessions on password reset
+      this.prisma.session.updateMany({ where: { userId: rec.userId }, data: { revokedAt: new Date() } }),
+    ]);
+    await this.audit.log({ actorId: rec.userId, action: 'PASSWORD_RESET_COMPLETED', entityType: 'User', entityId: rec.userId });
+    return { reset: true };
+  }
+
   async loginWithEmailPassword(
     email: string,
     password: string,
@@ -235,16 +348,35 @@ export class AuthService {
     if (user.isSuspended || user.deletedAt) {
       throw new ForbiddenException('Account suspended or deleted.');
     }
+    if (user.lockedUntil && user.lockedUntil > new Date()) {
+      throw new ForbiddenException('Account temporarily locked due to repeated failed login attempts.');
+    }
     const ok = await bcrypt.compare(password, user.passwordHash);
     if (!ok) {
+      const attempts = user.failedLoginAttempts + 1;
+      const shouldLock = attempts >= 5;
+      await this.prisma.user.update({
+        where: { id: user.id },
+        data: {
+          failedLoginAttempts: attempts,
+          lockedUntil: shouldLock ? new Date(Date.now() + 15 * 60 * 1000) : null,
+        },
+      });
       await this.audit.log({
         actorId: user.id,
-        action: 'PASSWORD_LOGIN_FAILED',
+        action: shouldLock ? 'ACCOUNT_LOCKED_BRUTE_FORCE' : 'PASSWORD_LOGIN_FAILED',
         entityType: 'User',
         entityId: user.id,
-        metadata: { role: user.role },
+        metadata: { role: user.role, attempts },
       });
       throw new UnauthorizedException('Invalid email or password.');
+    }
+
+    if (user.failedLoginAttempts > 0 || user.lockedUntil) {
+      await this.prisma.user.update({
+        where: { id: user.id },
+        data: { failedLoginAttempts: 0, lockedUntil: null },
+      });
     }
 
     // Administrator accounts MUST complete MFA verification before receiving an access token

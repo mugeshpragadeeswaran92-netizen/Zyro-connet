@@ -1,0 +1,160 @@
+/**
+ * ZYRO Connect V2 — Crypto-Agile Envelope & V3 Post-Quantum Migration Specification
+ *
+ * IMPORTANT DISCLOSURE:
+ * - Active V2 algorithms use classical Web Crypto primitives (ECDH P-256, HKDF-SHA-256, AES-256-GCM).
+ * - Post-quantum algorithms (ML-KEM-768, ML-DSA-65, HKDF-SHA-384) are REGISTERED as
+ *   future V3 profiles (`implemented: false`) to enable clean schema/envelope negotiation
+ *   without rebuilding messaging infrastructure.
+ * - V2 is NOT post-quantum secure and does NOT claim Signal Protocol / RFC 9420 MLS certification.
+ */
+
+export type CryptoAlgorithmId =
+  | 'ECDH-P256+HKDF-SHA256+AES-256-GCM'
+  | 'SENDER-KEY-P256+HKDF-SHA256+AES-256-GCM'
+  | 'MEDIA-AES-256-GCM+ECDH-P256-WRAP'
+  | 'HYBRID-X25519-MLKEM768+HKDF-SHA384+AES-256-GCM'
+  | 'ML-DSA-65-DETACHED-SIGNATURE';
+
+export interface CryptoProfileDescriptor {
+  id: CryptoAlgorithmId;
+  protocolName: string;
+  envelopeVersion: number;
+  status: 'ACTIVE_V2' | 'PLANNED_V3_PQC';
+  implemented: boolean;
+  securityRank: number;
+  kem?: string;
+  signature?: string;
+  kdf?: string;
+  aead?: string;
+}
+
+export const CRYPTO_PROFILE_REGISTRY: Record<CryptoAlgorithmId, CryptoProfileDescriptor> = {
+  'ECDH-P256+HKDF-SHA256+AES-256-GCM': {
+    id: 'ECDH-P256+HKDF-SHA256+AES-256-GCM',
+    protocolName: 'e2ee-ecdh-p256-aes256gcm-v1',
+    envelopeVersion: 2,
+    status: 'ACTIVE_V2',
+    implemented: true,
+    securityRank: 200,
+    kem: 'ECDH-P256',
+    kdf: 'HKDF-SHA-256',
+    aead: 'AES-256-GCM',
+  },
+  'SENDER-KEY-P256+HKDF-SHA256+AES-256-GCM': {
+    id: 'SENDER-KEY-P256+HKDF-SHA256+AES-256-GCM',
+    protocolName: 'e2ee-sender-key-v1',
+    envelopeVersion: 2,
+    status: 'ACTIVE_V2',
+    implemented: true,
+    securityRank: 200,
+    kem: 'ECDH-P256-WRAP',
+    kdf: 'HKDF-SHA-256',
+    aead: 'AES-256-GCM',
+  },
+  'MEDIA-AES-256-GCM+ECDH-P256-WRAP': {
+    id: 'MEDIA-AES-256-GCM+ECDH-P256-WRAP',
+    protocolName: 'zyro-media-e2ee-v2',
+    envelopeVersion: 2,
+    status: 'ACTIVE_V2',
+    implemented: true,
+    securityRank: 200,
+    kem: 'ECDH-P256-WRAP',
+    kdf: 'HKDF-SHA-256',
+    aead: 'AES-256-GCM',
+  },
+  'HYBRID-X25519-MLKEM768+HKDF-SHA384+AES-256-GCM': {
+    id: 'HYBRID-X25519-MLKEM768+HKDF-SHA384+AES-256-GCM',
+    protocolName: 'zyro-hybrid-pq-v3-planned',
+    envelopeVersion: 3,
+    status: 'PLANNED_V3_PQC',
+    implemented: false,
+    securityRank: 300,
+    kem: 'X25519+ML-KEM-768',
+    kdf: 'HKDF-SHA-384',
+    aead: 'AES-256-GCM',
+  },
+  'ML-DSA-65-DETACHED-SIGNATURE': {
+    id: 'ML-DSA-65-DETACHED-SIGNATURE',
+    protocolName: 'zyro-mldsa65-sig-v3-planned',
+    envelopeVersion: 3,
+    status: 'PLANNED_V3_PQC',
+    implemented: false,
+    securityRank: 300,
+    signature: 'ML-DSA-65',
+  },
+};
+
+export const DEPRECATED_PROTOCOLS = new Set([
+  'zyro-group-envelope-v1',
+  'plaintext',
+  'none',
+  'rc4',
+  'aes-128-ecb',
+]);
+
+export interface VersionedCryptoEnvelope {
+  envelopeVersion: number;
+  algorithm: CryptoAlgorithmId;
+  protocol: string;
+  keyId?: string;
+  groupEpoch?: number;
+  iv: string;
+  ciphertext: string;
+}
+
+/**
+ * Prevents silent downgrade to weaker or deprecated algorithms during V2/V3 negotiation.
+ */
+export function validateEnvelopeNoDowngrade(params: {
+  protocol: string;
+  algorithm?: string;
+  envelopeVersion?: number;
+  minSecurityRank?: number;
+}): { allowed: boolean; reason?: string } {
+  const minRank = params.minSecurityRank ?? 200;
+  const protoLower = (params.protocol || '').toLowerCase();
+
+  if (DEPRECATED_PROTOCOLS.has(protoLower)) {
+    return { allowed: false, reason: `Deprecated/insecure protocol rejected: ${params.protocol}` };
+  }
+
+  if (params.envelopeVersion !== undefined && params.envelopeVersion < 2) {
+    return { allowed: false, reason: `Envelope version ${params.envelopeVersion} is below minimum allowed version 2.` };
+  }
+
+  if (params.algorithm) {
+    const profile = CRYPTO_PROFILE_REGISTRY[params.algorithm as CryptoAlgorithmId];
+    if (!profile) {
+      return { allowed: false, reason: `Unknown cryptographic algorithm identifier: ${params.algorithm}` };
+    }
+    if (!profile.implemented) {
+      return {
+        allowed: false,
+        reason: `Algorithm ${params.algorithm} is reserved for V3 PQC and is not yet active in this build.`,
+      };
+    }
+    if (profile.securityRank < minRank) {
+      return { allowed: false, reason: `Algorithm downgrade rejected (${params.algorithm} rank ${profile.securityRank} < ${minRank}).` };
+    }
+  }
+
+  return { allowed: true };
+}
+
+/**
+ * Negotiates the highest mutually supported *implemented* algorithm without silent downgrade.
+ */
+export function negotiateHighestAlgorithm(
+  clientAlgorithms: string[],
+  serverAlgorithms: string[],
+  minSecurityRank = 200,
+): CryptoProfileDescriptor | null {
+  const serverSet = new Set(serverAlgorithms);
+  const candidates = clientAlgorithms
+    .filter((id) => serverSet.has(id))
+    .map((id) => CRYPTO_PROFILE_REGISTRY[id as CryptoAlgorithmId])
+    .filter((p): p is CryptoProfileDescriptor => Boolean(p && p.implemented && p.securityRank >= minSecurityRank))
+    .sort((a, b) => b.securityRank - a.securityRank);
+  return candidates[0] ?? null;
+}

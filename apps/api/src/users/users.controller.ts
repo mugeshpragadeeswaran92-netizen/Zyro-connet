@@ -273,4 +273,67 @@ export class UsersController {
     await this.prisma.notification.updateMany({ where: { userId: user.sub, isRead: false }, data: { isRead: true } });
     return { ok: true };
   }
+
+  @Get('me/notification-preferences')
+  async getNotificationPrefs(@CurrentUser() user: AuthUserPayload) {
+    return this.prisma.notificationPreference.upsert({
+      where: { userId: user.sub },
+      update: {},
+      create: { userId: user.sub },
+    });
+  }
+
+  @Put('me/notification-preferences')
+  async updateNotificationPrefs(@CurrentUser() user: AuthUserPayload, @Body() body: Record<string, any>) {
+    const allowed = [
+      'messagePush',
+      'callPush',
+      'groupPush',
+      'channelPush',
+      'mentionPush',
+      'quietHoursEnabled',
+      'quietHoursStart',
+      'quietHoursEnd',
+      'soundEnabled',
+    ];
+    const data: Record<string, any> = {};
+    for (const k of allowed) {
+      if (k in body) data[k] = body[k];
+    }
+    return this.prisma.notificationPreference.upsert({
+      where: { userId: user.sub },
+      update: data,
+      create: { userId: user.sub, ...data },
+    });
+  }
+
+  @Get('me/qr')
+  async getMyProfileQr(@CurrentUser() user: AuthUserPayload) {
+    const u = await this.prisma.user.findUnique({
+      where: { id: user.sub },
+      select: { id: true, username: true, displayName: true },
+    });
+    if (!u) throw new NotFoundException('User not found.');
+    return {
+      payload: JSON.stringify({ type: 'ZYRO_PROFILE', userId: u.id, username: u.username, displayName: u.displayName }),
+      username: u.username,
+    };
+  }
+
+  @Get('me/sessions')
+  async listMySessions(@CurrentUser() user: AuthUserPayload) {
+    return this.prisma.session.findMany({
+      where: { userId: user.sub, revokedAt: null },
+      select: {
+        id: true,
+        deviceId: true,
+        ipAddress: true,
+        userAgent: true,
+        createdAt: true,
+        expiresAt: true,
+        device: { select: { deviceName: true, deviceType: true, lastActiveAt: true } },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+  }
 }

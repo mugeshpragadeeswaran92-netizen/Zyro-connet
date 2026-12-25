@@ -319,6 +319,27 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
     }
   }
 
+  @SubscribeMessage('message:delivered')
+  async handleDelivered(
+    @ConnectedSocket() client: Socket,
+    @MessageBody() data: { conversationId: string; messageIds: string[] },
+  ) {
+    try {
+      const user = await this.verifySocketActive(client);
+      if (!user) return { ok: false, error: 'Unauthorized' };
+      await this.messaging.markDelivered(data.conversationId, user.sub, data.messageIds || []);
+      client.to(`conv:${data.conversationId}`).emit('receipt:delivered', {
+        conversationId: data.conversationId,
+        userId: user.sub,
+        messageIds: data.messageIds,
+        deliveredAt: new Date().toISOString(),
+      });
+      return { ok: true };
+    } catch (err: any) {
+      return { ok: false, error: err?.message || 'Forbidden' };
+    }
+  }
+
   // --- Hardened WebRTC Call Signaling (Membership & Participant Verified) ---
   @SubscribeMessage('call:initiate')
   async handleCallInitiate(
