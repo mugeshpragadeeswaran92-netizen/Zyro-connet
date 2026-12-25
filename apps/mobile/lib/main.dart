@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'services/api_client.dart';
+import 'services/native_crypto.dart';
 import 'services/secure_store.dart';
 import 'screens/conversation_screen.dart';
 
@@ -97,6 +98,23 @@ class _ZyroAuthGateState extends State<ZyroAuthGate> {
     }
   }
 
+  Future<void> _registerNativeDeviceKey() async {
+    final deviceId = _api.deviceId;
+    if (deviceId == null || deviceId.isEmpty) return;
+    try {
+      final crypto = ZyroNativeCrypto(ZyroSecureKeyStore());
+      final bundle = await crypto.getOrCreateIdentityKey();
+      final proof = await crypto.signKeyRotationProof(deviceId, bundle.fingerprint);
+      await _api.updateDeviceKey(
+        identityKeyPub: bundle.publicJwkString,
+        signingKeyPub: bundle.signingPublicJwkString,
+        registrationProof: proof,
+      );
+    } catch (_) {
+      // Non-native test hosts without platform channel will skip key upload cleanly.
+    }
+  }
+
   Future<void> _verifyOtp() async {
     setState(() {
       _loading = true;
@@ -110,6 +128,7 @@ class _ZyroAuthGateState extends State<ZyroAuthGate> {
         username: _usernameCtrl.text.trim(),
         displayName: _nameCtrl.text.trim(),
       );
+      await _registerNativeDeviceKey();
       setState(() => _user = res['user'] as Map<String, dynamic>);
     } catch (e) {
       setState(() => _error = e.toString());
@@ -139,6 +158,7 @@ class _ZyroAuthGateState extends State<ZyroAuthGate> {
         setState(() => _error = 'Admin MFA required: please sign in via the Admin Portal.');
         return;
       }
+      await _registerNativeDeviceKey();
       setState(() => _user = res['user'] as Map<String, dynamic>);
     } catch (e) {
       setState(() => _error = e.toString());

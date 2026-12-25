@@ -601,19 +601,40 @@ export class AuthService {
     deviceType: string;
     identityKeyPub: string;
     signingKeyPub?: string;
+    registrationProof?: string;
     mfaVerified: boolean;
     ipAddress?: string;
     userAgent?: string;
   }) {
     let identityKeyFingerprint: string | null = null;
-    try {
-      const parsed = JSON.parse(params.identityKeyPub);
-      if (parsed && parsed.kty === 'EC' && parsed.crv === 'P-256' && !('d' in parsed)) {
-        identityKeyFingerprint = sha256(
-          JSON.stringify({ crv: parsed.crv, kty: parsed.kty, x: parsed.x, y: parsed.y }),
-        );
+    const isNonE2eePlaceholder =
+      params.identityKeyPub.includes('"pending"') || params.identityKeyPub.includes('"adminPortal"');
+    if (!isNonE2eePlaceholder) {
+      const {
+        parseStrictPublicP256Jwk,
+        computeIdentityFingerprint,
+        verifyEcdsaP256Proof,
+      } = await import('../common/crypto-identity');
+      try {
+        parseStrictPublicP256Jwk(params.identityKeyPub);
+      } catch (err: any) {
+        throw new BadRequestException(err?.message || 'Invalid identityKeyPub.');
       }
-    } catch {}
+      identityKeyFingerprint = computeIdentityFingerprint(params.identityKeyPub);
+      if (params.signingKeyPub) {
+        try {
+          parseStrictPublicP256Jwk(params.signingKeyPub);
+        } catch (err: any) {
+          throw new BadRequestException(err?.message || 'Invalid signingKeyPub.');
+        }
+        if (params.registrationProof) {
+          const proofMsg = `zyro-device-reg:${params.user.id}:${identityKeyFingerprint}`;
+          if (!verifyEcdsaP256Proof(params.signingKeyPub, proofMsg, params.registrationProof)) {
+            throw new BadRequestException('Invalid ECDSA P-256 registrationProof for device registration.');
+          }
+        }
+      }
+    }
 
     const device = await this.prisma.device.create({
       data: {

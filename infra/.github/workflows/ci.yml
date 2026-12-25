@@ -1,4 +1,4 @@
-name: ZYRO Connect V2 CI
+name: ZYRO Connect V2.2 CI
 
 on:
   push:
@@ -37,7 +37,8 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
-      - run: pnpm install --frozen-lockfile || pnpm install
+      # Strict reproducibility: NO silent fallback to unlocked install
+      - run: pnpm install --frozen-lockfile
       - run: pnpm build:shared
       - run: pnpm --filter @zyro/shared test
       - run: pnpm db:generate
@@ -50,7 +51,7 @@ jobs:
       - run: pnpm --filter @zyro/api test
       - run: pnpm build:web
       - run: pnpm build:admin
-      - name: Run Live Phase 1 & V2 Security Suites
+      - name: Run All Live Security, Concurrency, and E2E Suites
         env:
           DATABASE_URL: postgresql://zyro:zyro_ci_password@localhost:5432/zyro_connect?schema=public
           REDIS_URL: redis://localhost:6379
@@ -72,6 +73,8 @@ jobs:
           node scripts/test-phase1-security.mjs
           node scripts/test-v2-suite.mjs
           node scripts/test-v21-remediation.mjs
+          node scripts/test-v22-crypto-concurrency.mjs
+          node scripts/test-e2e-messaging.mjs
 
   flutter-verify:
     runs-on: ubuntu-latest

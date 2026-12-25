@@ -228,6 +228,111 @@ class ZyroApiClient {
     return jsonDecode(res.body) as List<dynamic>;
   }
 
+  // --- V2.2 Encrypted Messaging, Key Management & Receipts ---
+  Future<Map<String, dynamic>> updateDeviceKey({
+    required String identityKeyPub,
+    String? signingKeyPub,
+    String? registrationProof,
+  }) async {
+    final res = await http.put(
+      Uri.parse('$baseUrl/api/users/me/device-key'),
+      headers: _headers,
+      body: jsonEncode({
+        'identityKeyPub': identityKeyPub,
+        if (signingKeyPub != null) 'signingKeyPub': signingKeyPub,
+        if (registrationProof != null) 'registrationProof': registrationProof,
+      }),
+    );
+    return _parseJson(res, 'Update device key');
+  }
+
+  Future<Map<String, dynamic>> sendEncryptedMessage({
+    required String conversationId,
+    required String clientMessageId,
+    required String ciphertext,
+    required String iv,
+    required String protocol,
+    int envelopeVersion = 2,
+    String? algorithm,
+    int? groupEpoch,
+    String type = 'TEXT',
+    String? replyToMessageId,
+  }) async {
+    final res = await http.post(
+      Uri.parse('$baseUrl/api/conversations/$conversationId/messages'),
+      headers: _headers,
+      body: jsonEncode({
+        'clientMessageId': clientMessageId,
+        'isEncrypted': true,
+        'ciphertext': ciphertext,
+        'iv': iv,
+        'protocol': protocol,
+        'envelopeVersion': envelopeVersion,
+        if (algorithm != null) 'algorithm': algorithm,
+        if (groupEpoch != null) 'groupEpoch': groupEpoch,
+        'type': type,
+        if (replyToMessageId != null) 'replyToMessageId': replyToMessageId,
+      }),
+    );
+    return _parseJson(res, 'Send message');
+  }
+
+  Future<Map<String, dynamic>> distributeGroupKeys({
+    required String conversationId,
+    required int epoch,
+    required String senderPublicKeyJwk,
+    required List<Map<String, String>> envelopes,
+  }) async {
+    final res = await http.post(
+      Uri.parse('$baseUrl/api/conversations/$conversationId/keys/distribute'),
+      headers: _headers,
+      body: jsonEncode({
+        'epoch': epoch,
+        'senderPublicKeyJwk': senderPublicKeyJwk,
+        'envelopes': envelopes,
+      }),
+    );
+    return _parseJson(res, 'Distribute group keys');
+  }
+
+  Future<List<dynamic>> getGroupKeys(String conversationId, int epoch) async {
+    final res = await http.get(
+      Uri.parse('$baseUrl/api/conversations/$conversationId/keys?epoch=$epoch'),
+      headers: _headers,
+    );
+    if (res.statusCode >= 400) throw Exception('Failed to fetch group key envelopes');
+    return jsonDecode(res.body) as List<dynamic>;
+  }
+
+  Future<void> markConversationRead(String conversationId) async {
+    await http.post(
+      Uri.parse('$baseUrl/api/conversations/$conversationId/read'),
+      headers: _headers,
+    );
+  }
+
+  Future<Map<String, dynamic>> reactToMessage(String messageId, String emoji) async {
+    final res = await http.post(
+      Uri.parse('$baseUrl/api/conversations/messages/$messageId/react'),
+      headers: _headers,
+      body: jsonEncode({'emoji': emoji}),
+    );
+    return _parseJson(res, 'React');
+  }
+
+  Future<void> deleteMessage(String messageId, {bool forEveryone = false}) async {
+    final res = await http.delete(
+      Uri.parse('$baseUrl/api/conversations/messages/$messageId?forEveryone=$forEveryone'),
+      headers: _headers,
+    );
+    if (res.statusCode >= 400) throw Exception('Failed to delete message');
+  }
+
+  Future<Map<String, dynamic>> getIceServers() async {
+    final res = await http.get(Uri.parse('$baseUrl/api/rtc/ice-servers'), headers: _headers);
+    return _parseJson(res, 'ICE servers');
+  }
+
   // --- ZYRO AI ---
   Future<Map<String, dynamic>> runAiAssist({
     required String prompt,

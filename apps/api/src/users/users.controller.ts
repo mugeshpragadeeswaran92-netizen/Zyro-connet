@@ -30,6 +30,7 @@ class UpdateProfileDto {
 class UpdateDeviceKeyDto {
   @IsString() identityKeyPub: string;
   @IsOptional() @IsString() signingKeyPub?: string;
+  @IsOptional() @IsString() registrationProof?: string;
 }
 
 class ReportDto {
@@ -90,28 +91,54 @@ export class UsersController {
 
   @Put('me/device-key')
   async updateDeviceKey(@CurrentUser() user: AuthUserPayload, @Body() dto: UpdateDeviceKeyDto) {
-    let parsed: any;
+    const {
+      parseStrictPublicP256Jwk,
+      computeIdentityFingerprint,
+      verifyEcdsaP256Proof,
+    } = await import('../common/crypto-identity');
+
     try {
-      parsed = JSON.parse(dto.identityKeyPub);
-    } catch {
-      throw new BadRequestException('identityKeyPub must be valid JSON JWK.');
+      parseStrictPublicP256Jwk(dto.identityKeyPub);
+    } catch (err: any) {
+      throw new BadRequestException(err?.message || 'identityKeyPub must be a valid public EC P-256 JWK.');
     }
-    if (!parsed || typeof parsed !== 'object' || parsed.kty !== 'EC' || parsed.crv !== 'P-256' || 'd' in parsed) {
-      throw new BadRequestException('identityKeyPub must be a valid public ECDH P-256 JWK (private parameter "d" forbidden).');
+    if (dto.signingKeyPub) {
+      try {
+        parseStrictPublicP256Jwk(dto.signingKeyPub);
+      } catch (err: any) {
+        throw new BadRequestException(err?.message || 'signingKeyPub must be a valid public EC P-256 JWK.');
+      }
     }
 
-    const crypto = await import('crypto');
-    const canonical = JSON.stringify({ crv: parsed.crv, kty: parsed.kty, x: parsed.x, y: parsed.y });
-    const newFingerprint = crypto.createHash('sha256').update(canonical).digest('hex');
+    const newFingerprint = computeIdentityFingerprint(dto.identityKeyPub);
 
     const current = await this.prisma.device.findFirst({
       where: { id: user.deviceId, userId: user.sub, isRevoked: false },
     });
     if (!current) throw new NotFoundException('Active device not found.');
+    if (current.identityKeyPub.includes('"adminPortal"')) {
+      throw new BadRequestException('Administrative portal devices cannot register E2EE messaging keys.');
+    }
 
     const keyChanged = current.identityKeyFingerprint !== newFingerprint;
+
+    // Require cryptographic ECDSA P-256 proof signed by the device's bound signingKeyPub when rotating keys
+    if (keyChanged && current.signingKeyPub) {
+      const proofMsg = `zyro-key-rotate:${current.id}:${newFingerprint}`;
+      if (!dto.registrationProof || !verifyEcdsaP256Proof(current.signingKeyPub, proofMsg, dto.registrationProof)) {
+        throw new BadRequestException(
+          'Device key rotation requires a valid ECDSA P-256 registrationProof signed by the existing device signing key.',
+        );
+      }
+    } else if (dto.signingKeyPub && dto.registrationProof) {
+      const proofMsg = `zyro-key-rotate:${current.id}:${newFingerprint}`;
+      if (!verifyEcdsaP256Proof(dto.signingKeyPub, proofMsg, dto.registrationProof)) {
+        throw new BadRequestException('Invalid ECDSA P-256 registrationProof for supplied signingKeyPub.');
+      }
+    }
+
     const updated = await this.prisma.$transaction(async (tx) => {
-      if (keyChanged && !current.identityKeyPub.includes('"pending"')) {
+      if (keyChanged) {
         await tx.deviceKeyHistory.create({
           data: {
             userId: user.sub,
@@ -139,7 +166,7 @@ export class UsersController {
           identityKeyFingerprint: newFingerprint,
           identityKeyVersion: keyChanged ? { increment: 1 } : current.identityKeyVersion,
           identityKeyUpdatedAt: keyChanged ? new Date() : current.identityKeyUpdatedAt,
-          signingKeyPub: dto.signingKeyPub,
+          signingKeyPub: dto.signingKeyPub ?? current.signingKeyPub,
           lastActiveAt: new Date(),
         },
         select: {

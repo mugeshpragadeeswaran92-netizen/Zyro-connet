@@ -58,11 +58,6 @@ function verifyMediaToken(mediaId: string, userId: string, deviceId: string, exp
   return crypto.timingSafeEqual(Buffer.from(expected, 'hex'), Buffer.from(sig, 'hex'));
 }
 
-function canonicalPubKey(jwkStr: string): string {
-  const parsed = JSON.parse(jwkStr);
-  return JSON.stringify({ crv: parsed.crv, kty: parsed.kty, x: parsed.x, y: parsed.y });
-}
-
 @ApiTags('Ecosystem: ZYRO AI, Student, Business & Encrypted Media')
 @ApiBearerAuth()
 @UseGuards(JwtAuthGuard)
@@ -538,15 +533,12 @@ export class EcosystemController {
       throw new BadRequestException('At least one media key envelope is required.');
     }
 
-    // 1. Validate senderPublicKeyJwk has no private "d" parameter AND matches registered sender device identity key
-    let parsedPub: any;
+    // 1. Strictly validate senderPublicKeyJwk and sender device key — ZERO placeholder/adminPortal bypasses!
+    const { canonicalizeP256Jwk, parseStrictPublicP256Jwk } = await import('../common/crypto-identity');
     try {
-      parsedPub = JSON.parse(body.senderPublicKeyJwk);
-    } catch {
-      throw new BadRequestException('senderPublicKeyJwk must be valid JSON.');
-    }
-    if (!parsedPub || parsedPub.kty !== 'EC' || parsedPub.crv !== 'P-256' || 'd' in parsedPub) {
-      throw new BadRequestException('senderPublicKeyJwk must be a valid public ECDH P-256 JWK (never include "d").');
+      parseStrictPublicP256Jwk(body.senderPublicKeyJwk);
+    } catch (err: any) {
+      throw new BadRequestException(err?.message || 'Invalid senderPublicKeyJwk.');
     }
 
     const senderDevice = await this.prisma.device.findFirst({
@@ -556,18 +548,14 @@ export class EcosystemController {
     if (!senderDevice) {
       throw new ForbiddenException('Sender device is revoked or invalid.');
     }
-    if (
-      !senderDevice.identityKeyPub.includes('"pending"') &&
-      !senderDevice.identityKeyPub.includes('"adminPortal"')
-    ) {
-      try {
-        if (canonicalPubKey(senderDevice.identityKeyPub) !== canonicalPubKey(body.senderPublicKeyJwk)) {
-          throw new ForbiddenException('senderPublicKeyJwk does not match the authenticated sender device identity key.');
-        }
-      } catch (err) {
-        if (err instanceof ForbiddenException) throw err;
-        throw new BadRequestException('Invalid registered sender device public key.');
-      }
+    let registeredCanon: string;
+    try {
+      registeredCanon = canonicalizeP256Jwk(senderDevice.identityKeyPub);
+    } catch {
+      throw new ForbiddenException('Sender device does not hold a valid E2EE P-256 identity key (placeholder/admin devices rejected).');
+    }
+    if (registeredCanon !== canonicalizeP256Jwk(body.senderPublicKeyJwk)) {
+      throw new ForbiddenException('senderPublicKeyJwk does not match the authenticated sender device identity key.');
     }
 
     // 2. Reject duplicate recipientDeviceId entries
@@ -634,7 +622,15 @@ export class EcosystemController {
         }),
       ),
     );
-    return { storedCount: stored.length, mediaId };
+    return {
+      storedCount: stored.length,
+      mediaId,
+      envelopeVersion: 2,
+      wrapAlgorithm: 'ECDH-P256+HKDF-SHA256+AES-256-GCM',
+      aadBinding: 'conversationId+senderDeviceId+recipientDeviceId',
+      forwardSecrecy: false,
+      note: 'Static ECDH P-256 media wrapping does not provide forward secrecy; upgrade path tracked in CRYPTO_PROTOCOL_EVALUATION.md.',
+    };
   }
 
   @Get('media/:id/key')

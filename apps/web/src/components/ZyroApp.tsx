@@ -514,7 +514,8 @@ export function ZyroApp() {
       }
     }
 
-    const encrypted = await encryptFileForUpload(file, activeConvId, recipients);
+    const myDeviceId = typeof window !== 'undefined' ? localStorage.getItem('zyro_device_id') || 'unknown-device' : 'unknown-device';
+    const encrypted = await encryptFileForUpload(file, activeConvId, recipients, myDeviceId);
     const form = new FormData();
     form.append('file', encrypted.encryptedBlob, `${file.name}.enc`);
     form.append('isEncrypted', 'true');

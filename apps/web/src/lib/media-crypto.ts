@@ -32,7 +32,10 @@ async function sha256Hex(buf: Uint8Array): Promise<string> {
     .join('');
 }
 
-async function deriveMediaWrapKey(peerPublicJwkString: string, mediaContext: string): Promise<CryptoKey> {
+async function deriveMediaWrapKey(
+  peerPublicJwkString: string,
+  saltContext: string,
+): Promise<CryptoKey> {
   const { privateKey } = await getOrCreateIdentityKeyPair();
   const peerPub = await crypto.subtle.importKey(
     'jwk',
@@ -48,8 +51,8 @@ async function deriveMediaWrapKey(peerPublicJwkString: string, mediaContext: str
     {
       name: 'HKDF',
       hash: 'SHA-256',
-      salt: enc.encode(`zyro-media-wrap:${mediaContext}`),
-      info: enc.encode('zyro-media-e2ee-v2'),
+      salt: enc.encode(`zyro-media-wrap:${saltContext}`),
+      info: enc.encode('zyro-media-e2ee-v2.2'),
     },
     hkdf,
     { name: 'AES-GCM', length: 256 },
@@ -58,10 +61,21 @@ async function deriveMediaWrapKey(peerPublicJwkString: string, mediaContext: str
   );
 }
 
+function assertValidRecipientKey(r: RecipientDeviceBundle): void {
+  if (!r.identityKeyPub || r.identityKeyPub.includes('"pending"') || r.identityKeyPub.includes('"adminPortal"')) {
+    throw new Error(`Recipient device ${r.deviceId} lacks a valid E2EE P-256 identity key.`);
+  }
+  const parsed = JSON.parse(r.identityKeyPub);
+  if (!parsed || parsed.kty !== 'EC' || parsed.crv !== 'P-256' || 'd' in parsed) {
+    throw new Error(`Recipient device ${r.deviceId} has an invalid public key.`);
+  }
+}
+
 export async function encryptFileForUpload(
   file: File,
   conversationId: string,
   recipients: RecipientDeviceBundle[],
+  senderDeviceId = 'unknown-device',
 ): Promise<{
   encryptedBlob: Blob;
   iv: string;
@@ -69,6 +83,7 @@ export async function encryptFileForUpload(
   senderPublicKeyJwk: string;
   envelopes: Array<{ recipientUserId: string; recipientDeviceId: string; wrappedKey: string; wrapIv: string }>;
 }> {
+  const enc = new TextEncoder();
   const plainBytes = new Uint8Array(await file.arrayBuffer());
   const rawMediaKey = crypto.getRandomValues(new Uint8Array(32));
   const iv = crypto.getRandomValues(new Uint8Array(12));
@@ -81,7 +96,13 @@ export async function encryptFileForUpload(
     ['encrypt'],
   );
 
-  const cipherBuf = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, mediaCryptoKey, plainBytes);
+  // V2.2: Bind media ciphertext to conversation & sender device via AES-GCM AAD
+  const mediaAad = enc.encode(`zyro-media-v2.2:${conversationId}:${senderDeviceId}`);
+  const cipherBuf = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv, additionalData: mediaAad },
+    mediaCryptoKey,
+    plainBytes,
+  );
   const cipherBytes = new Uint8Array(cipherBuf);
   const sha256 = await sha256Hex(cipherBytes);
 
@@ -89,12 +110,18 @@ export async function encryptFileForUpload(
   const envelopes: Array<{ recipientUserId: string; recipientDeviceId: string; wrappedKey: string; wrapIv: string }> = [];
 
   for (const r of recipients) {
-    if (!r.identityKeyPub || r.identityKeyPub.includes('"pending"') || r.identityKeyPub.includes('"adminPortal"')) {
-      continue;
-    }
-    const wrapKey = await deriveMediaWrapKey(r.identityKeyPub, conversationId);
+    assertValidRecipientKey(r);
+    const wrapKey = await deriveMediaWrapKey(
+      r.identityKeyPub,
+      `${conversationId}:${senderDeviceId}:${r.deviceId}`,
+    );
     const wrapIv = crypto.getRandomValues(new Uint8Array(12));
-    const wrappedBuf = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: wrapIv }, wrapKey, rawMediaKey);
+    const wrapAad = enc.encode(`zyro-media-wrap-aad:${conversationId}:${senderDeviceId}:${r.deviceId}`);
+    const wrappedBuf = await crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv: wrapIv, additionalData: wrapAad },
+      wrapKey,
+      rawMediaKey,
+    );
     envelopes.push({
       recipientUserId: r.userId,
       recipientDeviceId: r.deviceId,
@@ -119,11 +146,14 @@ export async function decryptDownloadedMedia(params: {
   mediaIv: string;
   expectedSha256?: string;
   conversationId: string;
+  senderDeviceId: string;
+  recipientDeviceId: string;
   senderPublicKeyJwk: string;
   wrappedKey: string;
   wrapIv: string;
   mimeType: string;
 }): Promise<Blob> {
+  const enc = new TextEncoder();
   const cipherBytes = new Uint8Array(params.ciphertextBytes);
   if (params.expectedSha256) {
     const actualSha = await sha256Hex(cipherBytes);
@@ -132,9 +162,15 @@ export async function decryptDownloadedMedia(params: {
     }
   }
 
-  const wrapKey = await deriveMediaWrapKey(params.senderPublicKeyJwk, params.conversationId);
+  const wrapKey = await deriveMediaWrapKey(
+    params.senderPublicKeyJwk,
+    `${params.conversationId}:${params.senderDeviceId}:${params.recipientDeviceId}`,
+  );
+  const wrapAad = enc.encode(
+    `zyro-media-wrap-aad:${params.conversationId}:${params.senderDeviceId}:${params.recipientDeviceId}`,
+  );
   const rawKeyBuf = await crypto.subtle.decrypt(
-    { name: 'AES-GCM', iv: base64ToBuf(params.wrapIv) as BufferSource },
+    { name: 'AES-GCM', iv: base64ToBuf(params.wrapIv) as BufferSource, additionalData: wrapAad },
     wrapKey,
     base64ToBuf(params.wrappedKey) as BufferSource,
   );
@@ -142,8 +178,9 @@ export async function decryptDownloadedMedia(params: {
   const mediaKey = await crypto.subtle.importKey('raw', rawKeyBytes, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
   rawKeyBytes.fill(0);
 
+  const mediaAad = enc.encode(`zyro-media-v2.2:${params.conversationId}:${params.senderDeviceId}`);
   const plainBuf = await crypto.subtle.decrypt(
-    { name: 'AES-GCM', iv: base64ToBuf(params.mediaIv) as BufferSource },
+    { name: 'AES-GCM', iv: base64ToBuf(params.mediaIv) as BufferSource, additionalData: mediaAad },
     mediaKey,
     cipherBytes as BufferSource,
   );

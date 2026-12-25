@@ -249,16 +249,62 @@ async function run() {
     assert.equal(denied.status, 403);
   });
 
-  await check('Master Admin login returns live DB metrics and audit logs', async () => {
+  await check('Master Admin login (with mandatory MFA) returns live DB metrics and audit logs', async () => {
+    const base32Decode = (s) => {
+      const alpha = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+      let bits = '';
+      for (const ch of s.replace(/=+$/, '').toUpperCase()) {
+        const idx = alpha.indexOf(ch);
+        if (idx >= 0) bits += idx.toString(2).padStart(5, '0');
+      }
+      const out = [];
+      for (let i = 0; i + 8 <= bits.length; i += 8) out.push(parseInt(bits.slice(i, i + 8), 2));
+      return Buffer.from(out);
+    };
+    const totp = (secret) => {
+      const counter = Buffer.alloc(8);
+      counter.writeBigUInt64BE(BigInt(Math.floor(Date.now() / 1000 / 30)));
+      const h = crypto.createHmac('sha1', base32Decode(secret)).update(counter).digest();
+      const off = h[h.length - 1] & 0x0f;
+      const code = ((h[off] & 0x7f) << 24) | ((h[off + 1] & 0xff) << 16) | ((h[off + 2] & 0xff) << 8) | (h[off + 3] & 0xff);
+      return String(code % 1_000_000).padStart(6, '0');
+    };
+
+    const adminEmail = process.env.SEED_ADMIN_EMAIL || 'admin@zyroconnect.local';
+    const adminPassword = process.env.SEED_ADMIN_PASSWORD || '';
+    assert.ok(adminPassword, 'SEED_ADMIN_PASSWORD env var must be provided to run admin E2E check');
+
     const login = await req('/api/auth/login', {
       method: 'POST',
-      body: JSON.stringify({
-        email: process.env.SEED_ADMIN_EMAIL || 'admin@zyroconnect.local',
-        password: process.env.SEED_ADMIN_PASSWORD || '',
-      }),
+      body: JSON.stringify({ email: adminEmail, password: adminPassword }),
     });
     assert.equal(login.ok, true, JSON.stringify(login.body));
-    const authAdmin = { Authorization: `Bearer ${login.body.accessToken}` };
+
+    let accessToken = login.body.accessToken;
+    if (login.body.mfaSetupRequired) {
+      const setup = await req('/api/auth/mfa/setup', {
+        method: 'POST',
+        body: JSON.stringify({ mfaSetupToken: login.body.mfaSetupToken }),
+      });
+      assert.equal(setup.ok, true, JSON.stringify(setup.body));
+      const enabled = await req('/api/auth/mfa/enable', {
+        method: 'POST',
+        body: JSON.stringify({ mfaSetupToken: login.body.mfaSetupToken, totpCode: totp(setup.body.secret) }),
+      });
+      assert.equal(enabled.ok, true, JSON.stringify(enabled.body));
+      accessToken = enabled.body.accessToken;
+    } else if (login.body.mfaRequired) {
+      const totpSecret = process.env.SEED_ADMIN_TOTP_SECRET || '';
+      assert.ok(totpSecret, 'SEED_ADMIN_TOTP_SECRET required when admin MFA is already enabled');
+      const verified = await req('/api/auth/mfa/verify', {
+        method: 'POST',
+        body: JSON.stringify({ mfaChallengeToken: login.body.mfaChallengeToken, totpCode: totp(totpSecret) }),
+      });
+      assert.equal(verified.ok, true, JSON.stringify(verified.body));
+      accessToken = verified.body.accessToken;
+    }
+    assert.ok(accessToken, 'Expected MFA-verified admin accessToken');
+    const authAdmin = { Authorization: `Bearer ${accessToken}` };
 
     const metrics = await req('/api/admin/metrics', { headers: authAdmin });
     assert.equal(metrics.ok, true);
