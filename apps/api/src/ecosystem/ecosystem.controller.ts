@@ -44,18 +44,23 @@ function hasDangerousMagicBytes(buf: Buffer): boolean {
   return false;
 }
 
-function signMediaToken(mediaId: string, userId: string, expiresAtMs: number): string {
+function signMediaToken(mediaId: string, userId: string, deviceId: string, expiresAtMs: number): string {
   return crypto
     .createHmac('sha256', getJwtAccessSecret())
-    .update(`media:${mediaId}:${userId}:${expiresAtMs}`)
+    .update(`media:${mediaId}:${userId}:${deviceId}:${expiresAtMs}`)
     .digest('hex');
 }
 
-function verifyMediaToken(mediaId: string, userId: string, expiresAtMs: number, sig: string): boolean {
+function verifyMediaToken(mediaId: string, userId: string, deviceId: string, expiresAtMs: number, sig: string): boolean {
   if (!sig || !Number.isFinite(expiresAtMs) || Date.now() > expiresAtMs) return false;
-  const expected = signMediaToken(mediaId, userId, expiresAtMs);
+  const expected = signMediaToken(mediaId, userId, deviceId, expiresAtMs);
   if (expected.length !== sig.length) return false;
   return crypto.timingSafeEqual(Buffer.from(expected, 'hex'), Buffer.from(sig, 'hex'));
+}
+
+function canonicalPubKey(jwkStr: string): string {
+  const parsed = JSON.parse(jwkStr);
+  return JSON.stringify({ crv: parsed.crv, kty: parsed.kty, x: parsed.x, y: parsed.y });
 }
 
 @ApiTags('Ecosystem: ZYRO AI, Student, Business & Encrypted Media')
@@ -74,25 +79,42 @@ export class EcosystemController {
     }
   }
 
-  private async assertMediaAccess(mediaId: string, userId: string) {
+  private async assertMediaAccess(mediaId: string, userId: string, deviceId: string) {
     const record = await this.prisma.mediaAttachment.findUnique({
       where: { id: mediaId },
-      include: { keyEnvelopes: { where: { recipientUserId: userId }, select: { id: true } } },
+      include: {
+        keyEnvelopes: {
+          where: { recipientUserId: userId, recipientDeviceId: deviceId },
+          select: { id: true },
+        },
+      },
     });
     if (!record || record.deletedAt) {
       throw new NotFoundException('Media not found.');
     }
-    if (record.ownerId === userId) return record;
 
-    // Authorized if user is a member of the linked conversation
+    // Verify requesting device is still active and belongs to userId
+    const device = await this.prisma.device.findFirst({
+      where: { id: deviceId, userId, isRevoked: false },
+      select: { id: true },
+    });
+    if (!device) {
+      throw new ForbiddenException('Device is revoked or unauthorized.');
+    }
+
+    // V2.1 FIX: When media is linked to a conversation, ALWAYS require CURRENT active membership!
+    // Removed members MUST NOT retain download access via stale MediaKeyEnvelope rows.
     if (record.conversationId) {
       const member = await this.prisma.conversationMember.findUnique({
         where: { conversationId_userId: { conversationId: record.conversationId, userId } },
       });
-      if (member) return record;
+      if (!member) {
+        throw new ForbiddenException('You are no longer a member of this conversation.');
+      }
+      return record;
     }
 
-    // Authorized if an encrypted media key envelope was explicitly wrapped for this user
+    if (record.ownerId === userId) return record;
     if (record.keyEnvelopes.length > 0) return record;
 
     throw new ForbiddenException('You are not authorized to access this private attachment.');
@@ -516,17 +538,81 @@ export class EcosystemController {
       throw new BadRequestException('At least one media key envelope is required.');
     }
 
+    // 1. Validate senderPublicKeyJwk has no private "d" parameter AND matches registered sender device identity key
     let parsedPub: any;
     try {
       parsedPub = JSON.parse(body.senderPublicKeyJwk);
     } catch {
       throw new BadRequestException('senderPublicKeyJwk must be valid JSON.');
     }
-    if (parsedPub && 'd' in parsedPub) {
-      throw new BadRequestException('Private key parameter "d" must never be uploaded.');
+    if (!parsedPub || parsedPub.kty !== 'EC' || parsedPub.crv !== 'P-256' || 'd' in parsedPub) {
+      throw new BadRequestException('senderPublicKeyJwk must be a valid public ECDH P-256 JWK (never include "d").');
     }
 
-    const stored = await Promise.all(
+    const senderDevice = await this.prisma.device.findFirst({
+      where: { id: user.deviceId, userId: user.sub, isRevoked: false },
+      select: { id: true, identityKeyPub: true },
+    });
+    if (!senderDevice) {
+      throw new ForbiddenException('Sender device is revoked or invalid.');
+    }
+    if (
+      !senderDevice.identityKeyPub.includes('"pending"') &&
+      !senderDevice.identityKeyPub.includes('"adminPortal"')
+    ) {
+      try {
+        if (canonicalPubKey(senderDevice.identityKeyPub) !== canonicalPubKey(body.senderPublicKeyJwk)) {
+          throw new ForbiddenException('senderPublicKeyJwk does not match the authenticated sender device identity key.');
+        }
+      } catch (err) {
+        if (err instanceof ForbiddenException) throw err;
+        throw new BadRequestException('Invalid registered sender device public key.');
+      }
+    }
+
+    // 2. Reject duplicate recipientDeviceId entries
+    const seenDevices = new Set<string>();
+    for (const env of body.envelopes) {
+      if (!env.recipientUserId || !env.recipientDeviceId || !env.wrappedKey?.trim() || !env.wrapIv?.trim()) {
+        throw new BadRequestException('Each media key envelope must include recipientUserId, recipientDeviceId, wrappedKey, and wrapIv.');
+      }
+      if (seenDevices.has(env.recipientDeviceId)) {
+        throw new BadRequestException(`Duplicate recipientDeviceId rejected: ${env.recipientDeviceId}`);
+      }
+      seenDevices.add(env.recipientDeviceId);
+    }
+
+    // 3. Validate conversation membership when media is tied to a conversation
+    if (media.conversationId) {
+      const members = await this.prisma.conversationMember.findMany({
+        where: { conversationId: media.conversationId },
+        select: { userId: true },
+      });
+      const memberSet = new Set(members.map((m) => m.userId));
+      for (const env of body.envelopes) {
+        if (!memberSet.has(env.recipientUserId)) {
+          throw new ForbiddenException(`Recipient user ${env.recipientUserId} is not a member of this conversation.`);
+        }
+      }
+    }
+
+    // 4. Validate every recipientDeviceId belongs to stated recipientUserId and is NOT revoked
+    const deviceIds = [...seenDevices];
+    const validDevices = await this.prisma.device.findMany({
+      where: { id: { in: deviceIds }, isRevoked: false },
+      select: { id: true, userId: true },
+    });
+    const deviceOwnerMap = new Map(validDevices.map((d) => [d.id, d.userId]));
+    for (const env of body.envelopes) {
+      if (deviceOwnerMap.get(env.recipientDeviceId) !== env.recipientUserId) {
+        throw new BadRequestException(
+          `Recipient device ${env.recipientDeviceId} is revoked or does not belong to user ${env.recipientUserId}.`,
+        );
+      }
+    }
+
+    // 5. Atomic key distribution via Prisma transaction
+    const stored = await this.prisma.$transaction(
       body.envelopes.map((env) =>
         this.prisma.mediaKeyEnvelope.upsert({
           where: { mediaId_recipientDeviceId: { mediaId, recipientDeviceId: env.recipientDeviceId } },
@@ -553,7 +639,7 @@ export class EcosystemController {
 
   @Get('media/:id/key')
   async getMyMediaKey(@CurrentUser() user: AuthUserPayload, @Param('id') mediaId: string) {
-    await this.assertMediaAccess(mediaId, user.sub);
+    await this.assertMediaAccess(mediaId, user.sub, user.deviceId);
     const envelope = await this.prisma.mediaKeyEnvelope.findUnique({
       where: { mediaId_recipientDeviceId: { mediaId, recipientDeviceId: user.deviceId } },
     });
@@ -565,9 +651,9 @@ export class EcosystemController {
 
   @Get('media/:id/signed-url')
   async createSignedDownloadUrl(@CurrentUser() user: AuthUserPayload, @Param('id') id: string) {
-    const record = await this.assertMediaAccess(id, user.sub);
-    const expiresAtMs = Date.now() + 60_000; // Short-lived 60-second signed URL
-    const sig = signMediaToken(record.id, user.sub, expiresAtMs);
+    const record = await this.assertMediaAccess(id, user.sub, user.deviceId);
+    const expiresAtMs = Date.now() + 60_000;
+    const sig = signMediaToken(record.id, user.sub, user.deviceId, expiresAtMs);
     return {
       mediaId: record.id,
       url: `/api/ecosystem/media/${record.id}?exp=${expiresAtMs}&sig=${sig}`,
@@ -610,17 +696,16 @@ export class EcosystemController {
     @Query('sig') sig: string | undefined,
     @Res() res: Response,
   ) {
-    const record = await this.assertMediaAccess(id, user.sub);
+    const record = await this.assertMediaAccess(id, user.sub, user.deviceId);
     if (exp || sig) {
-      const ok = verifyMediaToken(record.id, user.sub, Number(exp), sig || '');
+      const ok = verifyMediaToken(record.id, user.sub, user.deviceId, Number(exp), sig || '');
       if (!ok) {
-        throw new ForbiddenException('Signed media download URL is invalid or expired.');
+        throw new ForbiddenException('Signed media download URL is invalid, expired, or bound to a different device.');
       }
     }
     const filePath = path.join(this.storageDir, path.basename(record.storageKey));
     if (!fs.existsSync(filePath)) throw new NotFoundException('Media file missing on disk.');
 
-    // Serve encrypted bytes as octet-stream with strict nosniff & no-store headers
     res.setHeader('Content-Type', 'application/octet-stream');
     res.setHeader('X-Zyro-Encrypted', record.isEncrypted ? 'true' : 'false');
     res.setHeader('X-Zyro-Iv', record.iv || '');
@@ -641,14 +726,19 @@ export class EcosystemController {
     if (fs.existsSync(filePath)) {
       fs.unlinkSync(filePath);
     }
-    await this.prisma.mediaAttachment.update({
-      where: { id },
-      data: { deletedAt: new Date() },
+
+    // Atomic delete: scrub all MediaKeyEnvelope rows, mark deleted, and safely clamp storageUsedBytes >= 0
+    await this.prisma.$transaction(async (tx) => {
+      await tx.mediaKeyEnvelope.deleteMany({ where: { mediaId: id } });
+      await tx.mediaAttachment.update({
+        where: { id },
+        data: { deletedAt: new Date() },
+      });
+      const u = await tx.user.findUnique({ where: { id: user.sub }, select: { storageUsedBytes: true } });
+      const nextUsed = Math.max(0, (u?.storageUsedBytes ?? 0) - record.sizeBytes);
+      await tx.user.update({ where: { id: user.sub }, data: { storageUsedBytes: nextUsed } });
     });
-    await this.prisma.user.update({
-      where: { id: user.sub },
-      data: { storageUsedBytes: { decrement: Math.min(record.sizeBytes, 25 * 1024 * 1024) } },
-    });
-    return { deleted: true, id };
+
+    return { deleted: true, id, envelopesCleaned: true };
   }
 }

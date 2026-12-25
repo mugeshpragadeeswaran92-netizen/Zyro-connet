@@ -6,12 +6,14 @@ import helmet from 'helmet';
 import cookieParser from 'cookie-parser';
 import { AppModule } from './app.module';
 import { assertSecurityConfig, isOriginAllowed, isProduction } from './common/config';
+import { GlobalExceptionFilter } from './common/http-security';
 
 async function bootstrap() {
   // Refuse to start in production when required secrets or CORS allowlist are missing/weak
   assertSecurityConfig();
 
   const app = await NestFactory.create(AppModule);
+  app.useGlobalFilters(new GlobalExceptionFilter());
 
   app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
   app.use(cookieParser());

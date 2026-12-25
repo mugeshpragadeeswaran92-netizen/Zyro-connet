@@ -22,6 +22,7 @@ import {
   generateTotpSecret,
   verifyTotp,
 } from '../common/totp';
+import { sendOtpSms } from './sms.provider';
 
 function sha256(val: string): string {
   return crypto.createHash('sha256').update(val).digest('hex');
@@ -75,10 +76,7 @@ export class AuthService {
       data: { phoneE164, codeHash, maxAttempts, expiresAt },
     });
 
-    const smsProvider = process.env.SMS_PROVIDER || 'dev_log';
-    if (smsProvider === 'dev_log' && process.env.NODE_ENV !== 'production') {
-      this.logger.log(`[DEV SMS OTP] To ${phoneE164}: code issued (expires in ${ttlSeconds}s)`);
-    }
+    const smsRes = await sendOtpSms(phoneE164, code, ttlSeconds);
 
     const existingUser = await this.prisma.user.findUnique({
       where: { phoneE164 },
@@ -90,8 +88,9 @@ export class AuthService {
       phoneE164,
       expiresInSeconds: ttlSeconds,
       isExistingUser: Boolean(existingUser),
-      provider: smsProvider,
-      ...(this.isDevOtpEnabled
+      provider: smsRes.provider,
+      delivered: smsRes.delivered,
+      ...(process.env.NODE_ENV !== 'production' && this.isDevOtpEnabled
         ? { devOtpCode: code, devModeNotice: 'Development mode only. Configure Twilio or MSG91 for real SMS.' }
         : {}),
     };
@@ -606,24 +605,37 @@ export class AuthService {
     ipAddress?: string;
     userAgent?: string;
   }) {
+    let identityKeyFingerprint: string | null = null;
+    try {
+      const parsed = JSON.parse(params.identityKeyPub);
+      if (parsed && parsed.kty === 'EC' && parsed.crv === 'P-256' && !('d' in parsed)) {
+        identityKeyFingerprint = sha256(
+          JSON.stringify({ crv: parsed.crv, kty: parsed.kty, x: parsed.x, y: parsed.y }),
+        );
+      }
+    } catch {}
+
     const device = await this.prisma.device.create({
       data: {
         userId: params.user.id,
         deviceName: params.deviceName.slice(0, 64),
         deviceType: params.deviceType,
         identityKeyPub: params.identityKeyPub,
+        identityKeyFingerprint,
         signingKeyPub: params.signingKeyPub,
       },
     });
 
     const rawRefresh = crypto.randomBytes(48).toString('hex');
     const refreshTokenHash = sha256(rawRefresh);
+    const familyId = crypto.randomUUID();
     const expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
 
     const session = await this.prisma.session.create({
       data: {
         userId: params.user.id,
         deviceId: device.id,
+        familyId,
         refreshTokenHash,
         userAgent: params.userAgent,
         ipAddress: params.ipAddress,
@@ -658,6 +670,7 @@ export class AuthService {
       refreshToken: rawRefresh,
       deviceId: device.id,
       sessionId: session.id,
+      identityKeyFingerprint,
       mfaVerified: params.mfaVerified,
       user: {
         id: params.user.id,
@@ -676,6 +689,31 @@ export class AuthService {
 
   async refreshTokens(rawRefreshToken: string) {
     const hash = sha256(rawRefreshToken);
+
+    // V2.1 FIX: Refresh-token REPLAY detection!
+    // If an already-rotated token is presented again, revoke the entire session family immediately.
+    const replayed = await this.prisma.session.findUnique({
+      where: { previousRefreshTokenHash: hash },
+    });
+    if (replayed) {
+      await this.prisma.session.updateMany({
+        where: replayed.familyId ? { familyId: replayed.familyId } : { deviceId: replayed.deviceId },
+        data: { revokedAt: new Date() },
+      });
+      await this.prisma.device.update({
+        where: { id: replayed.deviceId },
+        data: { isRevoked: true, revokedAt: new Date() },
+      });
+      await this.audit.log({
+        actorId: replayed.userId,
+        action: 'REFRESH_TOKEN_REPLAY_DETECTED',
+        entityType: 'Session',
+        entityId: replayed.id,
+        metadata: { deviceId: replayed.deviceId, familyId: replayed.familyId },
+      });
+      throw new UnauthorizedException('Security alert: refresh token reuse detected. Device session revoked.');
+    }
+
     const session = await this.prisma.session.findUnique({
       where: { refreshTokenHash: hash },
       include: { user: true, device: true },
@@ -691,7 +729,6 @@ export class AuthService {
       throw new UnauthorizedException('Refresh token invalid, revoked, or expired.');
     }
 
-    // Admin refresh requires MFA to remain enabled
     const mfaVerified = session.user.role !== AdminRole.USER ? session.user.mfaEnabled : false;
     if (session.user.role !== AdminRole.USER && !session.user.mfaEnabled) {
       throw new UnauthorizedException('Administrator MFA must be configured to refresh session.');
@@ -701,6 +738,7 @@ export class AuthService {
     await this.prisma.session.update({
       where: { id: session.id },
       data: {
+        previousRefreshTokenHash: hash,
         refreshTokenHash: sha256(newRaw),
         expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
       },

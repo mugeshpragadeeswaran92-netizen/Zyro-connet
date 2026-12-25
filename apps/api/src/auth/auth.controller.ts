@@ -3,6 +3,7 @@ import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { IsEmail, IsOptional, IsString, MinLength } from 'class-validator';
 import { AuthService } from './auth.service';
 import { CurrentUser, JwtAuthGuard, AuthUserPayload } from '../common/auth.guards';
+import { RealtimeGateway } from '../realtime/realtime.gateway';
 
 class RequestOtpDto {
   @IsString() countryCode: string;
@@ -83,7 +84,10 @@ class ResetConfirmDto {
 @ApiTags('Authentication, MFA & Devices')
 @Controller('auth')
 export class AuthController {
-  constructor(private readonly auth: AuthService) {}
+  constructor(
+    private readonly auth: AuthService,
+    private readonly realtime: RealtimeGateway,
+  ) {}
 
   @Post('register')
   register(@Body() dto: RegisterEmailDto) {
@@ -164,8 +168,10 @@ export class AuthController {
   @ApiBearerAuth()
   @UseGuards(JwtAuthGuard)
   @Delete('devices/:deviceId')
-  revokeDevice(@CurrentUser() user: AuthUserPayload, @Param('deviceId') deviceId: string) {
-    return this.auth.revokeDevice(user.sub, deviceId);
+  async revokeDevice(@CurrentUser() user: AuthUserPayload, @Param('deviceId') deviceId: string) {
+    const res = await this.auth.revokeDevice(user.sub, deviceId);
+    await this.realtime.forceDisconnectDevice(deviceId);
+    return res;
   }
 
   @ApiBearerAuth()

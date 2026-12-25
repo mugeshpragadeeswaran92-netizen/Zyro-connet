@@ -187,39 +187,66 @@ model OtpChallenge {
 }
 
 model Device {
-  id               String   @id @default(uuid())
-  userId           String
-  user             User     @relation(fields: [userId], references: [id], onDelete: Cascade)
-  deviceName       String
-  deviceType       String   @default("WEB") // WEB | ANDROID | IOS | DESKTOP
-  identityKeyPub   String   // Public ECDH P-256 JWK (never private key!)
-  signingKeyPub    String?  // Optional public ECDSA signing JWK
-  pushToken        String?
-  isRevoked        Boolean  @default(false)
-  revokedAt        DateTime?
-  lastActiveAt     DateTime @default(now())
-  createdAt        DateTime @default(now())
+  id                     String   @id @default(uuid())
+  userId                 String
+  user                   User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  deviceName             String
+  deviceType             String   @default("WEB") // WEB | ANDROID | IOS | DESKTOP
+  identityKeyPub         String   // Public ECDH P-256 JWK (never private key!)
+  identityKeyFingerprint String?  // SHA-256 hex fingerprint of canonical public JWK
+  identityKeyVersion     Int      @default(1)
+  identityKeyUpdatedAt   DateTime @default(now())
+  signingKeyPub          String?  // Optional public ECDSA signing JWK
+  registrationProof      String?  // Optional ECDSA signature binding device registration to signingKeyPub
+  preKeyBundleJson       String?  // Reserved slot for future X3DH / PQXDH signed & one-time pre-keys
+  keyVerifiedAt          DateTime?
+  pushToken              String?
+  isRevoked              Boolean  @default(false)
+  revokedAt              DateTime?
+  lastActiveAt           DateTime @default(now())
+  createdAt              DateTime @default(now())
 
-  sessions         Session[]
+  sessions               Session[]
+  keyHistory             DeviceKeyHistory[]
 
   @@index([userId, isRevoked])
 }
 
+model DeviceKeyHistory {
+  id                  String   @id @default(uuid())
+  userId              String
+  deviceId            String
+  device              Device   @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  previousKeyPub      String
+  previousFingerprint String?
+  newKeyPub           String
+  newFingerprint      String
+  reason              String   @default("KEY_ROTATED") // KEY_ROTATED | DEVICE_REKEY
+  verifiedByUser      Boolean  @default(false)
+  createdAt           DateTime @default(now())
+
+  @@index([userId, createdAt])
+  @@index([deviceId, createdAt])
+}
+
 model Session {
-  id               String   @id @default(uuid())
-  userId           String
-  user             User     @relation(fields: [userId], references: [id], onDelete: Cascade)
-  deviceId         String
-  device           Device   @relation(fields: [deviceId], references: [id], onDelete: Cascade)
-  refreshTokenHash String   @unique
-  userAgent        String?
-  ipAddress        String?
-  expiresAt        DateTime
-  revokedAt        DateTime?
-  createdAt        DateTime @default(now())
+  id                       String   @id @default(uuid())
+  userId                   String
+  user                     User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  deviceId                 String
+  device                   Device   @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  familyId                 String?
+  refreshTokenHash         String   @unique
+  previousRefreshTokenHash String?  @unique
+  userAgent                String?
+  ipAddress                String?
+  expiresAt                DateTime
+  revokedAt                DateTime?
+  createdAt                DateTime @default(now())
 
   @@index([userId])
   @@index([deviceId])
+  @@index([familyId])
 }
 
 model DeviceLinkRequest {

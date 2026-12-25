@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 import 'services/api_client.dart';
+import 'services/secure_store.dart';
+import 'screens/conversation_screen.dart';
 
 void main() {
   runApp(const ZyroConnectApp());
@@ -390,6 +392,15 @@ class _ZyroHomeShellState extends State<ZyroHomeShell> {
                     title: Text((c['title'] ?? 'Direct Encrypted Chat').toString()),
                     subtitle: Text('${c['type']} • Epoch ${c['groupEpoch'] ?? 1}'),
                     trailing: Text('${c['unreadCount'] ?? 0}'),
+                    onTap: () => Navigator.of(context).push(
+                      MaterialPageRoute(
+                        builder: (_) => ConversationScreen(
+                          api: widget.api,
+                          conversation: c as Map<String, dynamic>,
+                          currentUser: widget.user,
+                        ),
+                      ),
+                    ),
                   ),
                 )),
         ],
@@ -512,6 +523,15 @@ class _ZyroHomeShellState extends State<ZyroHomeShell> {
             leading: const Icon(Icons.brightness_6),
             title: const Text('Toggle Light / Dark Theme'),
             onTap: widget.onToggleTheme,
+          ),
+          FutureBuilder<String>(
+            future: ZyroSecureKeyStore().platformInfo(),
+            builder: (_, snap) => ListTile(
+              dense: true,
+              leading: const Icon(Icons.security, color: ZyroColors.cyanGlow),
+              title: const Text('Secure Key Storage'),
+              subtitle: Text(snap.data ?? 'Checking native keystore...'),
+            ),
           ),
           const Divider(),
           Text('Notifications (${_notifications.length})', style: const TextStyle(fontWeight: FontWeight.bold)),

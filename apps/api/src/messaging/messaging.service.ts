@@ -232,30 +232,43 @@ export class MessagingService {
       throw new NotFoundException('Target user not found or unavailable.');
     }
 
-    await this.prisma.conversationMember.upsert({
-      where: { conversationId_userId: { conversationId, userId: targetUserId } },
-      update: {},
-      create: { conversationId, userId: targetUserId, role: MemberRole.MEMBER },
-    });
+    const updated = await this.prisma.$transaction(async (tx) => {
+      await tx.conversationMember.upsert({
+        where: { conversationId_userId: { conversationId, userId: targetUserId } },
+        update: {},
+        create: { conversationId, userId: targetUserId, role: MemberRole.MEMBER },
+      });
 
-    // Rotate epoch so existing members generate and distribute fresh sender keys for the new membership set
-    const updated = await this.prisma.conversation.update({
-      where: { id: conversationId },
-      data: { groupEpoch: { increment: 1 } },
-      include: {
-        members: {
-          include: {
-            user: {
-              select: {
-                id: true,
-                username: true,
-                displayName: true,
-                devices: { where: { isRevoked: false }, select: { id: true, deviceName: true, identityKeyPub: true } },
+      const nextConv = await tx.conversation.update({
+        where: { id: conversationId },
+        data: { groupEpoch: { increment: 1 } },
+        include: {
+          members: {
+            include: {
+              user: {
+                select: {
+                  id: true,
+                  username: true,
+                  displayName: true,
+                  devices: { where: { isRevoked: false }, select: { id: true, deviceName: true, identityKeyPub: true } },
+                },
               },
             },
           },
         },
-      },
+      });
+
+      await tx.groupAuditEvent.create({
+        data: {
+          conversationId,
+          actorId: actorUserId,
+          action: 'MEMBER_ADDED',
+          targetUserId,
+          metadata: { newEpoch: nextConv.groupEpoch },
+        },
+      });
+
+      return nextConv;
     });
 
     return { conversationId, groupEpoch: updated.groupEpoch, addedUserId: targetUserId, members: updated.members };
@@ -280,15 +293,37 @@ export class MessagingService {
       throw new ForbiddenException('Cannot remove the group owner.');
     }
 
-    await this.prisma.conversationMember.delete({
-      where: { conversationId_userId: { conversationId, userId: targetUserId } },
-    });
+    const updated = await this.prisma.$transaction(async (tx) => {
+      await tx.conversationMember.delete({
+        where: { conversationId_userId: { conversationId, userId: targetUserId } },
+      });
 
-    // Rotate epoch so removed user NEVER receives future sender keys or messages
-    const updated = await this.prisma.conversation.update({
-      where: { id: conversationId },
-      data: { groupEpoch: { increment: 1 } },
-      select: { id: true, groupEpoch: true },
+      // Purge any sender-key envelopes previously addressed to the removed user for current epoch onward
+      await tx.groupKeyEnvelope.deleteMany({
+        where: {
+          conversationId,
+          recipientUserId: targetUserId,
+          epoch: { gte: conv.groupEpoch },
+        },
+      });
+
+      const nextConv = await tx.conversation.update({
+        where: { id: conversationId },
+        data: { groupEpoch: { increment: 1 } },
+        select: { id: true, groupEpoch: true },
+      });
+
+      await tx.groupAuditEvent.create({
+        data: {
+          conversationId,
+          actorId: actorUserId,
+          action: isSelfLeave ? 'MEMBER_LEFT' : 'MEMBER_REMOVED',
+          targetUserId,
+          metadata: { newEpoch: nextConv.groupEpoch },
+        },
+      });
+
+      return nextConv;
     });
 
     return { conversationId, groupEpoch: updated.groupEpoch, removedUserId: targetUserId };
@@ -449,19 +484,74 @@ export class MessagingService {
     if (!params.envelopes || params.envelopes.length === 0) {
       throw new BadRequestException('At least one recipient device key envelope is required.');
     }
-    if (params.epoch < 1 || params.epoch > conv.groupEpoch + 1) {
-      throw new BadRequestException(`Invalid group epoch ${params.epoch} (current epoch: ${conv.groupEpoch}).`);
+    // V2.1 FIX: Reject stale epochs (< conv.groupEpoch) AND skipped future epochs (> conv.groupEpoch + 1)
+    if (params.epoch < conv.groupEpoch) {
+      throw new BadRequestException(`Stale group epoch ${params.epoch} rejected (current epoch: ${conv.groupEpoch}).`);
+    }
+    if (params.epoch > conv.groupEpoch + 1) {
+      throw new BadRequestException(`Skipped group epoch ${params.epoch} rejected (current epoch: ${conv.groupEpoch}).`);
     }
 
-    // Verify all recipient userIds are actual current members of this conversation
+    // 1. Validate senderPublicKeyJwk is valid public EC P-256 JWK (never private "d") AND matches registered sender device key
+    let parsedPub: Record<string, unknown>;
+    try {
+      parsedPub = JSON.parse(params.senderPublicKeyJwk);
+    } catch {
+      throw new BadRequestException('senderPublicKeyJwk must be valid JSON JWK.');
+    }
+    if (!parsedPub || parsedPub.kty !== 'EC' || parsedPub.crv !== 'P-256' || 'd' in parsedPub) {
+      throw new BadRequestException('SECURITY REJECTION: senderPublicKeyJwk must be a valid public EC P-256 JWK (no "d").');
+    }
+
+    const senderDevice = await this.prisma.device.findFirst({
+      where: { id: params.senderDeviceId, userId: params.senderUserId, isRevoked: false },
+      select: { id: true, identityKeyPub: true },
+    });
+    if (!senderDevice) {
+      throw new ForbiddenException('Sender device is revoked or unauthorized.');
+    }
+    if (
+      !senderDevice.identityKeyPub.includes('"pending"') &&
+      !senderDevice.identityKeyPub.includes('"adminPortal"')
+    ) {
+      const reg = JSON.parse(senderDevice.identityKeyPub);
+      const canon = (j: any) => JSON.stringify({ crv: j.crv, kty: j.kty, x: j.x, y: j.y });
+      if (canon(reg) !== canon(parsedPub)) {
+        throw new ForbiddenException('Sender public key does not match the registered device identity key.');
+      }
+    }
+
+    // 2. Reject duplicate recipientDeviceId entries
+    const seenDevices = new Set<string>();
+    for (const env of params.envelopes) {
+      if (!env.recipientUserId || !env.recipientDeviceId || !env.wrappedKey?.trim() || !env.wrapIv?.trim()) {
+        throw new BadRequestException('Every key envelope must include recipientUserId, recipientDeviceId, wrappedKey, and wrapIv.');
+      }
+      if (seenDevices.has(env.recipientDeviceId)) {
+        throw new BadRequestException(`Duplicate recipientDeviceId rejected: ${env.recipientDeviceId}`);
+      }
+      seenDevices.add(env.recipientDeviceId);
+    }
+
+    // 3. Verify all recipient userIds are current members of this conversation
     const currentMembers = await this.prisma.conversationMember.findMany({
       where: { conversationId: params.conversationId },
-      select: { userId: true },
+      select: {
+        userId: true,
+        user: {
+          select: {
+            devices: {
+              where: { isRevoked: false },
+              select: { id: true, identityKeyPub: true },
+            },
+          },
+        },
+      },
     });
     const memberSet = new Set(currentMembers.map((m) => m.userId));
 
     // Verify all recipientDeviceIds are active (non-revoked) devices belonging to the stated recipientUserId
-    const recipientDeviceIds = params.envelopes.map((e) => e.recipientDeviceId);
+    const recipientDeviceIds = [...seenDevices];
     const devices = await this.prisma.device.findMany({
       where: { id: { in: recipientDeviceIds }, isRevoked: false },
       select: { id: true, userId: true },
@@ -475,25 +565,29 @@ export class MessagingService {
       if (deviceOwnerMap.get(env.recipientDeviceId) !== env.recipientUserId) {
         throw new BadRequestException(`Device ${env.recipientDeviceId} is revoked or does not belong to user ${env.recipientUserId}.`);
       }
-      if (!env.wrappedKey || !env.wrapIv) {
-        throw new BadRequestException('Every key envelope must include wrappedKey and wrapIv.');
+    }
+
+    // 4. Verify complete recipient-device distribution for all active E2EE-capable devices in the group
+    const expectedActiveDeviceIds: string[] = [];
+    for (const m of currentMembers) {
+      for (const d of m.user.devices) {
+        if (!d.identityKeyPub.includes('"pending"') && !d.identityKeyPub.includes('"adminPortal"')) {
+          expectedActiveDeviceIds.push(d.id);
+        }
       }
     }
-
-    // Validate senderPublicKeyJwk is valid JSON public key (must never contain private "d" parameter!)
-    let parsedPub: Record<string, unknown>;
-    try {
-      parsedPub = JSON.parse(params.senderPublicKeyJwk);
-    } catch {
-      throw new BadRequestException('senderPublicKeyJwk must be valid JSON JWK.');
-    }
-    if ('d' in parsedPub) {
-      throw new BadRequestException('SECURITY REJECTION: Private key parameter "d" must NEVER be sent to the server.');
+    const missingDevices = expectedActiveDeviceIds.filter((id) => !seenDevices.has(id));
+    if (missingDevices.length > 0) {
+      throw new BadRequestException(
+        `Incomplete group key distribution: missing ${missingDevices.length} active authorized device(s).`,
+      );
     }
 
-    const stored = await Promise.all(
-      params.envelopes.map((env) =>
-        this.prisma.groupKeyEnvelope.upsert({
+    // 5. Atomic DB transaction: store envelopes, advance epoch if needed, and record GroupAuditEvent
+    const stored = await this.prisma.$transaction(async (tx) => {
+      const results: Array<{ id: string; epoch: number; senderDeviceId: string; recipientDeviceId: string }> = [];
+      for (const env of params.envelopes) {
+        const row = await tx.groupKeyEnvelope.upsert({
           where: {
             conversationId_epoch_senderDeviceId_recipientDeviceId: {
               conversationId: params.conversationId,
@@ -519,16 +613,28 @@ export class MessagingService {
             wrapIv: env.wrapIv,
           },
           select: { id: true, epoch: true, senderDeviceId: true, recipientDeviceId: true },
-        }),
-      ),
-    );
+        });
+        results.push(row);
+      }
 
-    if (params.epoch > conv.groupEpoch) {
-      await this.prisma.conversation.update({
-        where: { id: params.conversationId },
-        data: { groupEpoch: params.epoch },
+      if (params.epoch > conv.groupEpoch) {
+        await tx.conversation.update({
+          where: { id: params.conversationId },
+          data: { groupEpoch: params.epoch },
+        });
+      }
+
+      await tx.groupAuditEvent.create({
+        data: {
+          conversationId: params.conversationId,
+          actorId: params.senderUserId,
+          action: 'KEY_EPOCH_DISTRIBUTED',
+          metadata: { epoch: params.epoch, deviceCount: results.length, senderDeviceId: params.senderDeviceId },
+        },
       });
-    }
+
+      return results;
+    });
 
     return { storedCount: stored.length, epoch: params.epoch, envelopes: stored };
   }
@@ -693,9 +799,28 @@ export class MessagingService {
             `Group conversations must use protocol "${GROUP_E2EE_PROTOCOL}" with distributed sender-key envelopes.`,
           );
         }
-        const effectiveEpoch = params.groupEpoch ?? conv.groupEpoch;
-        if (!Number.isInteger(effectiveEpoch) || effectiveEpoch < 1) {
-          throw new BadRequestException('Group encrypted messages must specify a valid integer groupEpoch.');
+        // V2.1 FIX: STRICT epoch equality required — stale or future epochs rejected!
+        if (params.groupEpoch === undefined || params.groupEpoch === null || !Number.isInteger(params.groupEpoch)) {
+          throw new BadRequestException('Group encrypted messages must explicitly specify an integer groupEpoch.');
+        }
+        if (params.groupEpoch !== conv.groupEpoch) {
+          throw new BadRequestException(
+            `Group epoch mismatch: message specifies epoch ${params.groupEpoch}, but current active groupEpoch is ${conv.groupEpoch}. Rotate and re-encrypt.`,
+          );
+        }
+        if (params.senderDeviceId) {
+          const hasEnvelope = await this.prisma.groupKeyEnvelope.count({
+            where: {
+              conversationId: params.conversationId,
+              epoch: conv.groupEpoch,
+              senderDeviceId: params.senderDeviceId,
+            },
+          });
+          if (hasEnvelope === 0) {
+            throw new BadRequestException(
+              `No sender key envelopes distributed for epoch ${conv.groupEpoch} from this device. Distribute keys first.`,
+            );
+          }
         }
       }
     }

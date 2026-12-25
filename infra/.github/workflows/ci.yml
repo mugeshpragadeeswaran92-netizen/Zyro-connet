@@ -71,6 +71,7 @@ jobs:
           for i in $(seq 1 30); do curl -sf http://localhost:4000/health >/dev/null && break; sleep 0.5; done
           node scripts/test-phase1-security.mjs
           node scripts/test-v2-suite.mjs
+          node scripts/test-v21-remediation.mjs
 
   flutter-verify:
     runs-on: ubuntu-latest

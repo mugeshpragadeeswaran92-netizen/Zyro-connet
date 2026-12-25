@@ -17,6 +17,16 @@ import { MessagingService } from '../messaging/messaging.service';
 import { AuthUserPayload } from '../common/auth.guards';
 import { getJwtAccessSecret, isOriginAllowed } from '../common/config';
 
+const MAX_SIGNALING_JSON_BYTES = 64 * 1024; // 64 KB cap for SDP/ICE payloads
+
+function assertPayloadSize(obj: unknown, maxBytes = MAX_SIGNALING_JSON_BYTES) {
+  if (obj === undefined || obj === null) return;
+  const serialized = typeof obj === 'string' ? obj : JSON.stringify(obj);
+  if (Buffer.byteLength(serialized, 'utf8') > maxBytes) {
+    throw new ForbiddenException('Payload exceeds maximum permitted size.');
+  }
+}
+
 @WebSocketGateway({
   cors: {
     origin: (origin, callback) => {
@@ -42,6 +52,88 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
     private readonly redis: RedisService,
     private readonly messaging: MessagingService,
   ) {}
+
+  /**
+   * Emits presence updates ONLY to authorized peers respecting onlineStatusVisibility,
+   * lastSeenVisibility, and BlockedUser privacy settings (NEVER broadcasts globally!).
+   */
+  private async emitPrivacyFilteredPresence(userId: string, isOnline: boolean, lastSeenAt: Date) {
+    const privacy = await this.prisma.userPrivacySettings.findUnique({ where: { userId } });
+    const onlineVis = privacy?.onlineStatusVisibility || 'EVERYONE';
+    const lastSeenVis = privacy?.lastSeenVisibility || 'CONTACTS';
+
+    if (onlineVis === 'NOBODY' && lastSeenVis === 'NOBODY') {
+      return;
+    }
+
+    // Determine candidate peers sharing conversations or contacts
+    const [memberships, contacts, blocks] = await Promise.all([
+      this.prisma.conversationMember.findMany({
+        where: { conversation: { members: { some: { userId } } }, userId: { not: userId } },
+        select: { userId: true },
+      }),
+      this.prisma.contact.findMany({
+        where: { OR: [{ ownerId: userId }, { contactUserId: userId }] },
+        select: { ownerId: true, contactUserId: true },
+      }),
+      this.prisma.blockedUser.findMany({
+        where: { OR: [{ blockerId: userId }, { blockedId: userId }] },
+        select: { blockerId: true, blockedId: true },
+      }),
+    ]);
+
+    const blockedSet = new Set(blocks.map((b) => (b.blockerId === userId ? b.blockedId : b.blockerId)));
+    const contactSet = new Set(contacts.map((c) => (c.ownerId === userId ? c.contactUserId : c.ownerId)));
+    const peerIds = new Set<string>([
+      ...memberships.map((m) => m.userId),
+      ...contactSet,
+    ]);
+
+    for (const peerId of peerIds) {
+      if (blockedSet.has(peerId)) continue;
+      const isContact = contactSet.has(peerId);
+      const canSeeOnline = onlineVis === 'EVERYONE' || (onlineVis === 'CONTACTS' && isContact);
+      const canSeeLastSeen = lastSeenVis === 'EVERYONE' || (lastSeenVis === 'CONTACTS' && isContact);
+      if (!canSeeOnline && !canSeeLastSeen) continue;
+
+      this.server.to(`user:${peerId}`).emit('presence:update', {
+        userId,
+        ...(canSeeOnline ? { isOnline } : {}),
+        ...(canSeeLastSeen ? { lastSeenAt: lastSeenAt.toISOString() } : {}),
+      });
+    }
+  }
+
+  /**
+   * Immediately evicts a removed user's sockets from a conversation room.
+   */
+  async evictUserFromConversation(conversationId: string, userId: string) {
+    if (!this.server) return;
+    const sockets = await this.server.in(`user:${userId}`).fetchSockets();
+    for (const sock of sockets) {
+      sock.leave(`conv:${conversationId}`);
+      sock.emit('conversation:removed', { conversationId });
+    }
+  }
+
+  /**
+   * Immediately disconnects all live WebSocket connections belonging to a revoked device.
+   */
+  async forceDisconnectDevice(deviceId: string) {
+    if (!this.server) return;
+    const sockets = await this.server.in(`device:${deviceId}`).fetchSockets();
+    for (const sock of sockets) {
+      sock.emit('security:device_revoked', { deviceId });
+      sock.disconnect(true);
+    }
+  }
+
+  private async checkRateLimit(bucket: string, limit: number, windowSec: number): Promise<void> {
+    const count = await this.redis.incrWithExpiry(`ws_rl:${bucket}`, windowSec);
+    if (count > limit) {
+      throw new ForbiddenException('Rate limit exceeded. Slow down and retry shortly.');
+    }
+  }
 
   async handleConnection(client: Socket) {
     try {
@@ -72,7 +164,6 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
         return;
       }
 
-      // Reject revoked devices, revoked sessions, or suspended/deleted users
       const session = await this.prisma.session.findUnique({
         where: { id: payload.sessionId },
         select: {
@@ -102,24 +193,21 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
       await client.join(`device:${payload.deviceId}`);
 
       const memberships = await this.prisma.conversationMember.findMany({
-        where: { userId: payload.sub },
+        where: { userId: payload.sub, conversation: { deletedAt: null } },
         select: { conversationId: true },
       });
       for (const m of memberships) {
         await client.join(`conv:${m.conversationId}`);
       }
 
+      const now = new Date();
       await this.redis.sadd('online_users', payload.sub);
       await this.prisma.user.update({
         where: { id: payload.sub },
-        data: { isOnline: true, lastSeenAt: new Date() },
+        data: { isOnline: true, lastSeenAt: now },
       });
 
-      this.server.emit('presence:update', {
-        userId: payload.sub,
-        isOnline: true,
-        lastSeenAt: new Date().toISOString(),
-      });
+      await this.emitPrivacyFilteredPresence(payload.sub, true, now);
       this.logger.log(`WS connected: @${payload.username} (${client.id})`);
     } catch (err: any) {
       this.logger.warn(`WS auth rejected: ${err?.message}`);
@@ -131,7 +219,7 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
     const user: AuthUserPayload | undefined = client.data.user;
     if (!user) return;
 
-    const userRoom = this.server.sockets.adapter.rooms.get(`user:${user.sub}`);
+    const userRoom = this.server?.sockets?.adapter?.rooms?.get(`user:${user.sub}`);
     if (!userRoom || userRoom.size === 0) {
       await this.redis.srem('online_users', user.sub);
       const now = new Date();
@@ -139,11 +227,7 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
         where: { id: user.sub },
         data: { isOnline: false, lastSeenAt: now },
       });
-      this.server.emit('presence:update', {
-        userId: user.sub,
-        isOnline: false,
-        lastSeenAt: now.toISOString(),
-      });
+      await this.emitPrivacyFilteredPresence(user.sub, false, now);
     }
   }
 
@@ -152,27 +236,37 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
     if (!user) return null;
     const session = await this.prisma.session.findUnique({
       where: { id: user.sessionId },
-      select: { revokedAt: true, device: { select: { isRevoked: true } } },
+      select: {
+        revokedAt: true,
+        expiresAt: true,
+        device: { select: { isRevoked: true } },
+        user: { select: { isSuspended: true, deletedAt: true } },
+      },
     });
-    if (!session || session.revokedAt || !session.device || session.device.isRevoked) {
+    if (
+      !session ||
+      session.revokedAt ||
+      new Date() > session.expiresAt ||
+      !session.device ||
+      session.device.isRevoked ||
+      !session.user ||
+      session.user.isSuspended ||
+      session.user.deletedAt
+    ) {
       client.disconnect(true);
       return null;
     }
     return user;
   }
 
-  /**
-   * Verifies call exists, caller is an actual member of the call's conversation,
-   * and (if provided) targetUserId is also an actual member of that same conversation.
-   */
   private async assertCallParticipant(
     callId: string,
     callerUserId: string,
     targetUserId?: string,
     allowedStatuses?: CallStatus[],
   ) {
-    if (!callId) {
-      throw new NotFoundException('callId is required.');
+    if (!callId || typeof callId !== 'string' || callId.length > 100) {
+      throw new NotFoundException('Valid callId is required.');
     }
     const call = await this.prisma.call.findUnique({ where: { id: callId } });
     if (!call) {
@@ -182,14 +276,13 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
       throw new ForbiddenException(`Call action not allowed in status ${call.status}.`);
     }
 
-    // Verify caller belongs to the call's conversation
     await this.messaging.assertMember(call.conversationId, callerUserId);
-
-    // Verify target user also belongs to the call's conversation
     if (targetUserId) {
+      if (typeof targetUserId !== 'string' || targetUserId.length > 100) {
+        throw new ForbiddenException('Invalid targetUserId.');
+      }
       await this.messaging.assertMember(call.conversationId, targetUserId);
     }
-
     return call;
   }
 
@@ -198,6 +291,10 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
     try {
       const user = await this.verifySocketActive(client);
       if (!user) return { ok: false, error: 'Unauthorized' };
+      await this.checkRateLimit(`join:${user.sub}`, 60, 60);
+      if (!data?.conversationId || typeof data.conversationId !== 'string') {
+        return { ok: false, error: 'conversationId required' };
+      }
       await this.messaging.assertMember(data.conversationId, user.sub);
       await client.join(`conv:${data.conversationId}`);
       return { ok: true, joined: true, conversationId: data.conversationId };
@@ -219,6 +316,9 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
       plaintextContent?: string;
       isEncrypted?: boolean;
       protocol?: string;
+      envelopeVersion?: number;
+      algorithm?: string;
+      keyId?: string;
       groupEpoch?: number;
       type?: any;
       replyToMessageId?: string;
@@ -228,6 +328,11 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
     try {
       const user = await this.verifySocketActive(client);
       if (!user) return { ok: false, error: 'Unauthorized' };
+      await this.checkRateLimit(`msg:${user.sub}`, 60, 10);
+      assertPayloadSize(body?.ciphertext, 256 * 1024);
+      if (!body?.conversationId || !body?.clientMessageId) {
+        return { ok: false, error: 'conversationId and clientMessageId are required.' };
+      }
 
       const message = await this.messaging.sendMessage({
         conversationId: body.conversationId,
@@ -237,6 +342,9 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
         type: body.type,
         isEncrypted: body.isEncrypted,
         protocol: body.protocol,
+        envelopeVersion: body.envelopeVersion,
+        algorithm: body.algorithm,
+        keyId: body.keyId,
         groupEpoch: body.groupEpoch,
         ciphertext: body.ciphertext,
         iv: body.iv,
@@ -265,6 +373,7 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
     try {
       const user = await this.verifySocketActive(client);
       if (!user) return { ok: false, error: 'Unauthorized' };
+      await this.checkRateLimit(`typing:${user.sub}`, 30, 10);
       await this.messaging.assertMember(data?.conversationId, user.sub);
 
       client.to(`conv:${data.conversationId}`).emit('typing:update', {
@@ -306,11 +415,13 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
     try {
       const user = await this.verifySocketActive(client);
       if (!user) return { ok: false, error: 'Unauthorized' };
-      await this.messaging.markRead(data.conversationId, user.sub, data.messageIds);
+      await this.checkRateLimit(`read:${user.sub}`, 60, 10);
+      const ids = Array.isArray(data?.messageIds) ? data.messageIds.slice(0, 100) : undefined;
+      await this.messaging.markRead(data.conversationId, user.sub, ids);
       client.to(`conv:${data.conversationId}`).emit('receipt:read', {
         conversationId: data.conversationId,
         userId: user.sub,
-        messageIds: data.messageIds,
+        messageIds: ids,
         readAt: new Date().toISOString(),
       });
       return { ok: true };
@@ -327,11 +438,13 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
     try {
       const user = await this.verifySocketActive(client);
       if (!user) return { ok: false, error: 'Unauthorized' };
-      await this.messaging.markDelivered(data.conversationId, user.sub, data.messageIds || []);
+      await this.checkRateLimit(`dlv:${user.sub}`, 60, 10);
+      const ids = Array.isArray(data?.messageIds) ? data.messageIds.slice(0, 100) : [];
+      await this.messaging.markDelivered(data.conversationId, user.sub, ids);
       client.to(`conv:${data.conversationId}`).emit('receipt:delivered', {
         conversationId: data.conversationId,
         userId: user.sub,
-        messageIds: data.messageIds,
+        messageIds: ids,
         deliveredAt: new Date().toISOString(),
       });
       return { ok: true };
@@ -340,7 +453,7 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
     }
   }
 
-  // --- Hardened WebRTC Call Signaling (Membership & Participant Verified) ---
+  // --- Hardened WebRTC Call Signaling (Rate-Limited, Size-Validated & Participant-Verified) ---
   @SubscribeMessage('call:initiate')
   async handleCallInitiate(
     @ConnectedSocket() client: Socket,
@@ -349,6 +462,8 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
     try {
       const user = await this.verifySocketActive(client);
       if (!user) return { ok: false, error: 'Unauthorized' };
+      await this.checkRateLimit(`call_init:${user.sub}`, 10, 60);
+      assertPayloadSize(data?.offer);
       await this.messaging.assertMember(data.conversationId, user.sub);
 
       const call = await this.prisma.call.create({
@@ -386,6 +501,7 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
     try {
       const user = await this.verifySocketActive(client);
       if (!user) return { ok: false, error: 'Unauthorized' };
+      assertPayloadSize(data?.answer);
       const call = await this.assertCallParticipant(data.callId, user.sub, data.targetUserId, [
         CallStatus.RINGING,
         CallStatus.ACTIVE,
@@ -418,6 +534,8 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
     try {
       const user = await this.verifySocketActive(client);
       if (!user) return { ok: false, error: 'Unauthorized' };
+      await this.checkRateLimit(`ice:${user.sub}`, 120, 10);
+      assertPayloadSize(data?.candidate, 16 * 1024);
       const call = await this.assertCallParticipant(data.callId, user.sub, data.targetUserId, [
         CallStatus.RINGING,
         CallStatus.ACTIVE,
@@ -468,7 +586,6 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
     try {
       const user = await this.verifySocketActive(client);
       if (!user) return { ok: false, error: 'Unauthorized' };
-      // Authoritatively derive conversationId from DB call record, never trust client payload
       const call = await this.assertCallParticipant(data.callId, user.sub);
 
       if (call.status !== CallStatus.ENDED && call.status !== CallStatus.REJECTED && call.status !== CallStatus.MISSED) {

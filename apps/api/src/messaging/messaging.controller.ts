@@ -6,6 +6,7 @@ import { IsArray, IsBoolean, IsEnum, IsInt, IsNumber, IsOptional, IsString, Min,
 import { MessagingService } from './messaging.service';
 import { AuthUserPayload, CurrentUser, JwtAuthGuard } from '../common/auth.guards';
 import { PrismaService } from '../common/prisma.service';
+import { RealtimeGateway } from '../realtime/realtime.gateway';
 
 class CreateDirectDto {
   @IsString() targetUserId: string;
@@ -78,6 +79,7 @@ export class MessagingController {
   constructor(
     private readonly messaging: MessagingService,
     private readonly prisma: PrismaService,
+    private readonly realtime: RealtimeGateway,
   ) {}
 
   @Get()
@@ -101,8 +103,10 @@ export class MessagingController {
   }
 
   @Delete(':id/members/:userId')
-  removeMember(@CurrentUser() user: AuthUserPayload, @Param('id') id: string, @Param('userId') targetUserId: string) {
-    return this.messaging.removeGroupMember(id, user.sub, targetUserId);
+  async removeMember(@CurrentUser() user: AuthUserPayload, @Param('id') id: string, @Param('userId') targetUserId: string) {
+    const res = await this.messaging.removeGroupMember(id, user.sub, targetUserId);
+    await this.realtime.evictUserFromConversation(id, targetUserId);
+    return res;
   }
 
   @Post(':id/keys/rotate')

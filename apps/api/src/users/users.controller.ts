@@ -90,24 +90,79 @@ export class UsersController {
 
   @Put('me/device-key')
   async updateDeviceKey(@CurrentUser() user: AuthUserPayload, @Body() dto: UpdateDeviceKeyDto) {
+    let parsed: any;
     try {
-      const parsed = JSON.parse(dto.identityKeyPub);
-      if (parsed && typeof parsed === 'object' && 'd' in parsed) {
-        throw new Error('Private key parameter "d" must never be uploaded to the server.');
-      }
-    } catch (err: any) {
-      if (err?.message?.includes('Private key parameter')) {
-        throw new BadRequestException(err.message);
-      }
+      parsed = JSON.parse(dto.identityKeyPub);
+    } catch {
+      throw new BadRequestException('identityKeyPub must be valid JSON JWK.');
     }
+    if (!parsed || typeof parsed !== 'object' || parsed.kty !== 'EC' || parsed.crv !== 'P-256' || 'd' in parsed) {
+      throw new BadRequestException('identityKeyPub must be a valid public ECDH P-256 JWK (private parameter "d" forbidden).');
+    }
+
+    const crypto = await import('crypto');
+    const canonical = JSON.stringify({ crv: parsed.crv, kty: parsed.kty, x: parsed.x, y: parsed.y });
+    const newFingerprint = crypto.createHash('sha256').update(canonical).digest('hex');
+
+    const current = await this.prisma.device.findFirst({
+      where: { id: user.deviceId, userId: user.sub, isRevoked: false },
+    });
+    if (!current) throw new NotFoundException('Active device not found.');
+
+    const keyChanged = current.identityKeyFingerprint !== newFingerprint;
+    const updated = await this.prisma.$transaction(async (tx) => {
+      if (keyChanged && !current.identityKeyPub.includes('"pending"')) {
+        await tx.deviceKeyHistory.create({
+          data: {
+            userId: user.sub,
+            deviceId: current.id,
+            previousKeyPub: current.identityKeyPub,
+            previousFingerprint: current.identityKeyFingerprint,
+            newKeyPub: dto.identityKeyPub,
+            newFingerprint,
+            reason: 'KEY_ROTATED',
+          },
+        });
+        await tx.notification.create({
+          data: {
+            userId: user.sub,
+            type: 'SECURITY',
+            title: 'Identity key changed',
+            body: `Your device "${current.deviceName}" rotated its identity key (fingerprint ${newFingerprint.slice(0, 12)}…).`,
+          },
+        });
+      }
+      return tx.device.update({
+        where: { id: current.id },
+        data: {
+          identityKeyPub: dto.identityKeyPub,
+          identityKeyFingerprint: newFingerprint,
+          identityKeyVersion: keyChanged ? { increment: 1 } : current.identityKeyVersion,
+          identityKeyUpdatedAt: keyChanged ? new Date() : current.identityKeyUpdatedAt,
+          signingKeyPub: dto.signingKeyPub,
+          lastActiveAt: new Date(),
+        },
+        select: {
+          id: true,
+          deviceName: true,
+          identityKeyPub: true,
+          identityKeyFingerprint: true,
+          identityKeyVersion: true,
+        },
+      });
+    });
+
+    return { ...updated, keyChanged };
+  }
+
+  @Post('devices/:deviceId/verify-key')
+  async verifyDeviceKey(@CurrentUser() _user: AuthUserPayload, @Param('deviceId') deviceId: string) {
+    const dev = await this.prisma.device.findUnique({ where: { id: deviceId } });
+    if (!dev || dev.isRevoked) throw new NotFoundException('Active device not found.');
     return this.prisma.device.update({
-      where: { id: user.deviceId },
-      data: {
-        identityKeyPub: dto.identityKeyPub,
-        signingKeyPub: dto.signingKeyPub,
-        lastActiveAt: new Date(),
-      },
-      select: { id: true, deviceName: true, identityKeyPub: true },
+      where: { id: deviceId },
+      data: { keyVerifiedAt: new Date() },
+      select: { id: true, identityKeyFingerprint: true, keyVerifiedAt: true },
     });
   }
 
@@ -168,7 +223,7 @@ export class UsersController {
         accountMode: true,
         devices: {
           where: { isRevoked: false },
-          select: { id: true, deviceName: true, identityKeyPub: true },
+          select: { id: true, deviceName: true, identityKeyPub: true, identityKeyFingerprint: true, identityKeyVersion: true },
         },
       },
     });
@@ -176,7 +231,7 @@ export class UsersController {
   }
 
   /**
-   * Fetch active public key bundles for a user (used for E2EE session establishment & safety numbers).
+   * Fetch active public key bundles & key-change history for a user.
    */
   @Get(':userId/keys')
   async getPublicKeys(@Param('userId') userId: string) {
@@ -188,7 +243,19 @@ export class UsersController {
         displayName: true,
         devices: {
           where: { isRevoked: false },
-          select: { id: true, deviceName: true, deviceType: true, identityKeyPub: true, signingKeyPub: true, createdAt: true },
+          select: {
+            id: true,
+            deviceName: true,
+            deviceType: true,
+            identityKeyPub: true,
+            identityKeyFingerprint: true,
+            identityKeyVersion: true,
+            identityKeyUpdatedAt: true,
+            keyVerifiedAt: true,
+            signingKeyPub: true,
+            createdAt: true,
+            keyHistory: { orderBy: { createdAt: 'desc' }, take: 5 },
+          },
         },
       },
     });

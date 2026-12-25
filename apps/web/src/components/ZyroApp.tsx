@@ -53,7 +53,17 @@ import {
   unwrapAndStoreGroupSenderKey,
   type RecipientDeviceBundle,
 } from '@/lib/e2ee';
-import { cacheMessages, enqueueOutbox, getCachedMessages, getDraft, listOutbox, removeFromOutbox, saveDraft } from '@/lib/idb';
+import {
+  acceptChangedPeerKey,
+  cacheMessages,
+  checkOrPinPeerKey,
+  enqueueOutbox,
+  getCachedMessages,
+  getDraft,
+  listOutbox,
+  removeFromOutbox,
+  saveDraft,
+} from '@/lib/idb';
 import { encryptFileForUpload } from '@/lib/media-crypto';
 import { AuthScreen } from './AuthScreen';
 import { CallsPanel, CommunitiesPanel, EcosystemModesPanel, SettingsPanel, UpdatesPanel, ZyroAiPanel } from './EcosystemPanels';
@@ -79,6 +89,12 @@ export function ZyroApp() {
   const [msgSearch, setMsgSearch] = useState('');
   const [showInfoPanel, setShowInfoPanel] = useState(false);
   const [safetyNumber, setSafetyNumber] = useState<SafetyNumberResult | null>(null);
+  const [keyChangeWarning, setKeyChangeWarning] = useState<{
+    userId: string;
+    deviceId: string;
+    previousFingerprint: string;
+    newFingerprint: string;
+  } | null>(null);
   const [typingMap, setTypingMap] = useState<Record<string, string>>({});
   const [wsConnected, setWsConnected] = useState(false);
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
@@ -867,6 +883,30 @@ export function ZyroApp() {
                       </button>
                     </div>
                   </header>
+                  {keyChangeWarning && (
+                    <div className="px-4 py-2.5 bg-amber-500/15 border-b border-amber-500/40 text-xs text-amber-100 flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <strong className="text-amber-300">Security Notice:</strong> This contact&apos;s identity key changed (
+                        <span className="font-mono">{keyChangeWarning.previousFingerprint.slice(0, 8)}</span> →{' '}
+                        <span className="font-mono">{keyChangeWarning.newFingerprint.slice(0, 8)}</span>). Verify safety number out-of-band before sending sensitive messages.
+                      </div>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await acceptChangedPeerKey(
+                            keyChangeWarning.userId,
+                            keyChangeWarning.deviceId,
+                            keyChangeWarning.newFingerprint,
+                          );
+                          await apiFetch(`/users/devices/${keyChangeWarning.deviceId}/verify-key`, { method: 'POST' }).catch(() => {});
+                          setKeyChangeWarning(null);
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-amber-500/30 hover:bg-amber-500/40 text-amber-100 font-semibold"
+                      >
+                        Verify &amp; Accept New Key
+                      </button>
+                    </div>
+                  )}
 
                   {/* Messages Feed */}
                   <div className="flex-1 overflow-y-auto p-4 space-y-3">
