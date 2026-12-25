@@ -96,6 +96,9 @@ model User {
   email               String?     @unique
   passwordHash        String?
   twoStepPinHash      String?
+  mfaEnabled          Boolean     @default(false)
+  mfaSecretEnc        String?
+  mfaBackupCodeHashes String[]    @default([])
   displayName         String
   bio                 String      @default("Hey there! I am using ZYRO Connect.")
   avatarUrl           String?
@@ -273,6 +276,7 @@ model Conversation {
   requireJoinApproval   Boolean          @default(false)
   maxMembers            Int              @default(1024)
   disappearingSeconds   Int              @default(0) // 0 = off
+  groupEpoch            Int              @default(1) // Incremented on member add/remove/revoke for sender-key rotation
   communityId           String?
   community             Community?       @relation(fields: [communityId], references: [id], onDelete: SetNull)
   directKey             String?          @unique // deterministic sorted userId1:userId2 for DIRECT uniqueness
@@ -282,6 +286,7 @@ model Conversation {
 
   members               ConversationMember[]
   messages              Message[]
+  groupKeyEnvelopes     GroupKeyEnvelope[]
   calls                 Call[]
   polls                 Poll[]
   events                GroupEvent[]
@@ -324,10 +329,11 @@ model Message {
   // E2EE envelope (server NEVER decrypts private messages)
   isEncrypted        Boolean      @default(true)
   protocol           String       @default("e2ee-ecdh-p256-aes256gcm-v1")
+  groupEpoch         Int?         // Sender-key epoch used to encrypt GROUP/COMMUNITY_ANNOUNCEMENT messages
   ciphertext         String?      // Base64 encrypted payload for private/group chats
   iv                 String?      // Base64 12-byte GCM IV
-  keyWrapsJson       String?      // JSON map of deviceId -> wrapped key / ephemeral public key
-  plaintextContent   String?      // ONLY populated for public non-E2EE channels or system events
+  keyWrapsJson       String?      // JSON map of deviceId -> wrapped key / ephemeral public key metadata
+  plaintextContent   String?      // ONLY populated for public non-E2EE channels
 
   replyToMessageId   String?
   forwardedFromId    String?
@@ -348,6 +354,24 @@ model Message {
   @@unique([conversationId, senderId, clientMessageId])
   @@index([conversationId, createdAt])
   @@index([expiresAt])
+}
+
+model GroupKeyEnvelope {
+  id                  String       @id @default(uuid())
+  conversationId      String
+  conversation        Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  epoch               Int
+  senderUserId        String
+  senderDeviceId      String
+  senderPublicKeyJwk  String       // Sender device ECDH P-256 public JWK used for wrapping
+  recipientUserId     String
+  recipientDeviceId   String
+  wrappedKey          String       // Base64 AES-256-GCM ciphertext of the 32-byte random group sender key
+  wrapIv              String       // Base64 12-byte GCM IV
+  createdAt           DateTime     @default(now())
+
+  @@unique([conversationId, epoch, senderDeviceId, recipientDeviceId])
+  @@index([conversationId, epoch, recipientDeviceId])
 }
 
 model MessageReceipt {

@@ -74,6 +74,7 @@ export interface QueuedMessage {
   ciphertext: string;
   iv: string;
   protocol: string;
+  groupEpoch?: number;
   type?: string;
   createdAt: number;
 }

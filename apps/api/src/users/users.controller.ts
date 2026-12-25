@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Delete,
@@ -89,6 +90,16 @@ export class UsersController {
 
   @Put('me/device-key')
   async updateDeviceKey(@CurrentUser() user: AuthUserPayload, @Body() dto: UpdateDeviceKeyDto) {
+    try {
+      const parsed = JSON.parse(dto.identityKeyPub);
+      if (parsed && typeof parsed === 'object' && 'd' in parsed) {
+        throw new Error('Private key parameter "d" must never be uploaded to the server.');
+      }
+    } catch (err: any) {
+      if (err?.message?.includes('Private key parameter')) {
+        throw new BadRequestException(err.message);
+      }
+    }
     return this.prisma.device.update({
       where: { id: user.deviceId },
       data: {

@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useEffect, useState, useCallback } from 'react';
-import { Shield, Users, Flag, Activity, Building2, FileText, Lock, LogOut, RefreshCw } from 'lucide-react';
+import { Shield, Users, Flag, Activity, Building2, FileText, Lock, LogOut, RefreshCw, KeyRound } from 'lucide-react';
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000';
 
@@ -9,6 +9,12 @@ export default function AdminPortalPage() {
   const [token, setToken] = useState<string | null>(null);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [totpCode, setTotpCode] = useState('');
+  const [backupCode, setBackupCode] = useState('');
+  const [mfaChallengeToken, setMfaChallengeToken] = useState<string | null>(null);
+  const [mfaSetupToken, setMfaSetupToken] = useState<string | null>(null);
+  const [mfaSetupData, setMfaSetupData] = useState<{ secret: string; otpauthUri: string } | null>(null);
+  const [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [tab, setTab] = useState<'overview' | 'users' | 'reports' | 'businesses' | 'flags' | 'audit'>('overview');
 
@@ -61,7 +67,7 @@ export default function AdminPortalPage() {
   }, [token, adminFetch]);
 
   useEffect(() => {
-    const saved = localStorage.getItem('zyro_admin_token');
+    const saved = sessionStorage.getItem('zyro_admin_token');
     if (saved) setToken(saved);
   }, []);
 
@@ -78,11 +84,80 @@ export default function AdminPortalPage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email, password, deviceName: 'ZYRO Master Admin Portal' }),
       });
-      if (!res.ok) throw new Error('Invalid administrator credentials.');
-      const data = await res.json();
-      if (data.user.role === 'USER') throw new Error('Standard user accounts cannot access the Admin Portal.');
-      localStorage.setItem('zyro_admin_token', data.accessToken);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.message || 'Invalid administrator credentials.');
+
+      if (data.mfaSetupRequired) {
+        setMfaSetupToken(data.mfaSetupToken);
+        const setupRes = await fetch(`${API_BASE}/api/auth/mfa/setup`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mfaSetupToken: data.mfaSetupToken }),
+        });
+        const setupJson = await setupRes.json();
+        if (!setupRes.ok) throw new Error(setupJson.message || 'Failed to initiate MFA setup.');
+        setMfaSetupData(setupJson);
+        return;
+      }
+
+      if (data.mfaRequired) {
+        setMfaChallengeToken(data.mfaChallengeToken);
+        return;
+      }
+
+      if (data.user?.role === 'USER') throw new Error('Standard user accounts cannot access the Admin Portal.');
+      sessionStorage.setItem('zyro_admin_token', data.accessToken);
       setToken(data.accessToken);
+    } catch (err: any) {
+      setError(err.message);
+    }
+  }
+
+  async function handleEnableMfa(e: React.FormEvent) {
+    e.preventDefault();
+    if (!mfaSetupToken) return;
+    setError(null);
+    try {
+      const res = await fetch(`${API_BASE}/api/auth/mfa/enable`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mfaSetupToken, totpCode, deviceName: 'ZYRO Master Admin Portal' }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.message || 'Invalid authenticator code.');
+      setRecoveryCodes(data.backupCodes || []);
+      sessionStorage.setItem('zyro_admin_token', data.accessToken);
+      setToken(data.accessToken);
+      setMfaSetupToken(null);
+      setMfaSetupData(null);
+      setTotpCode('');
+    } catch (err: any) {
+      setError(err.message);
+    }
+  }
+
+  async function handleVerifyMfa(e: React.FormEvent) {
+    e.preventDefault();
+    if (!mfaChallengeToken) return;
+    setError(null);
+    try {
+      const res = await fetch(`${API_BASE}/api/auth/mfa/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mfaChallengeToken,
+          totpCode: totpCode.trim() || undefined,
+          backupCode: backupCode.trim() || undefined,
+          deviceName: 'ZYRO Master Admin Portal',
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.message || 'MFA verification failed.');
+      sessionStorage.setItem('zyro_admin_token', data.accessToken);
+      setToken(data.accessToken);
+      setMfaChallengeToken(null);
+      setTotpCode('');
+      setBackupCode('');
     } catch (err: any) {
       setError(err.message);
     }
@@ -91,12 +166,12 @@ export default function AdminPortalPage() {
   if (!token) {
     return (
       <div className="min-h-screen flex items-center justify-center p-4 bg-[#040B1A]">
-        <form onSubmit={handleLogin} className="w-full max-w-md p-8 rounded-3xl bg-[#081226] border border-[#183058] space-y-5 shadow-2xl">
+        <div className="w-full max-w-md p-8 rounded-3xl bg-[#081226] border border-[#183058] space-y-5 shadow-2xl">
           <div className="flex items-center gap-3">
             <img src="/zyro-logo.png" alt="ZYRO" className="w-12 h-12 rounded-xl" />
             <div>
               <h1 className="font-bold text-lg text-white">ZYRO Master Admin</h1>
-              <p className="text-xs text-[#00D4FF]">Role-Based Operations Portal</p>
+              <p className="text-xs text-[#00D4FF]">MFA-Protected Operations Portal</p>
             </div>
           </div>
           <div className="p-3 rounded-xl bg-[#00A3FF]/10 border border-[#00A3FF]/30 text-[11px] text-[#BFE8FF] flex items-start gap-2">
@@ -104,14 +179,71 @@ export default function AdminPortalPage() {
             <span>Zero-knowledge boundary: Administrators have NO access to private message plaintext, decryption keys, or private media.</span>
           </div>
           {error && <div className="p-3 rounded-xl bg-red-500/15 border border-red-500/40 text-xs text-red-200">{error}</div>}
-          <div className="space-y-3">
-            <input required type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="admin@zyroconnect.local" className="w-full bg-[#0F1F3D] border border-[#183058] rounded-xl px-4 py-2.5 text-sm text-white focus:outline-none focus:border-[#00A3FF]" />
-            <input required type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Password" className="w-full bg-[#0F1F3D] border border-[#183058] rounded-xl px-4 py-2.5 text-sm text-white focus:outline-none focus:border-[#00A3FF]" />
-          </div>
-          <button type="submit" className="w-full py-3 rounded-xl bg-gradient-to-r from-[#0077CC] to-[#00A3FF] font-semibold text-sm text-white">
-            Sign In to Admin Portal
-          </button>
-        </form>
+
+          {mfaSetupData ? (
+            <form onSubmit={handleEnableMfa} className="space-y-4">
+              <div className="p-3 rounded-xl bg-[#0F1F3D] border border-[#183058] text-xs space-y-2">
+                <div className="font-semibold text-[#00D4FF] flex items-center gap-1.5">
+                  <KeyRound className="w-4 h-4" /> Mandatory Admin MFA Setup
+                </div>
+                <p className="text-[#9FB4D9]">Add this secret to your authenticator app (TOTP SHA-1, 6 digits, 30s):</p>
+                <code className="block p-2 rounded-lg bg-[#040B1A] font-mono text-[#00D4FF] break-all select-all">
+                  {mfaSetupData.secret}
+                </code>
+                <p className="text-[10px] text-[#6F88B0] break-all">{mfaSetupData.otpauthUri}</p>
+              </div>
+              <input
+                required
+                type="text"
+                inputMode="numeric"
+                maxLength={6}
+                value={totpCode}
+                onChange={(e) => setTotpCode(e.target.value)}
+                placeholder="Enter 6-digit TOTP code"
+                className="w-full bg-[#0F1F3D] border border-[#183058] rounded-xl px-4 py-2.5 text-sm font-mono tracking-widest text-white focus:outline-none focus:border-[#00A3FF]"
+              />
+              <button type="submit" className="w-full py-3 rounded-xl bg-gradient-to-r from-[#0077CC] to-[#00A3FF] font-semibold text-sm text-white">
+                Verify & Enable MFA
+              </button>
+            </form>
+          ) : mfaChallengeToken ? (
+            <form onSubmit={handleVerifyMfa} className="space-y-3">
+              <p className="text-xs text-[#9FB4D9]">Enter your 6-digit authenticator code (or a one-time backup code).</p>
+              <input
+                type="text"
+                inputMode="numeric"
+                maxLength={6}
+                value={totpCode}
+                onChange={(e) => setTotpCode(e.target.value)}
+                placeholder="6-digit TOTP code"
+                className="w-full bg-[#0F1F3D] border border-[#183058] rounded-xl px-4 py-2.5 text-sm font-mono tracking-widest text-white focus:outline-none focus:border-[#00A3FF]"
+              />
+              <input
+                type="text"
+                value={backupCode}
+                onChange={(e) => setBackupCode(e.target.value)}
+                placeholder="Or recovery code (XXXXX-XXXXX)"
+                className="w-full bg-[#0F1F3D] border border-[#183058] rounded-xl px-4 py-2.5 text-xs font-mono text-white focus:outline-none focus:border-[#00A3FF]"
+              />
+              <button type="submit" className="w-full py-3 rounded-xl bg-gradient-to-r from-[#0077CC] to-[#00A3FF] font-semibold text-sm text-white">
+                Verify MFA & Sign In
+              </button>
+              <button type="button" onClick={() => setMfaChallengeToken(null)} className="w-full py-1.5 text-xs text-[#8EA7CF]">
+                ← Back to sign in
+              </button>
+            </form>
+          ) : (
+            <form onSubmit={handleLogin} className="space-y-4">
+              <div className="space-y-3">
+                <input required type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="Administrator email" className="w-full bg-[#0F1F3D] border border-[#183058] rounded-xl px-4 py-2.5 text-sm text-white focus:outline-none focus:border-[#00A3FF]" />
+                <input required type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Password" className="w-full bg-[#0F1F3D] border border-[#183058] rounded-xl px-4 py-2.5 text-sm text-white focus:outline-none focus:border-[#00A3FF]" />
+              </div>
+              <button type="submit" className="w-full py-3 rounded-xl bg-gradient-to-r from-[#0077CC] to-[#00A3FF] font-semibold text-sm text-white">
+                Continue to MFA Verification
+              </button>
+            </form>
+          )}
+        </div>
       </div>
     );
   }
@@ -132,7 +264,7 @@ export default function AdminPortalPage() {
           <img src="/zyro-logo.png" alt="ZYRO" className="w-9 h-9 rounded-xl" />
           <div>
             <h1 className="font-bold text-sm">ZYRO Connect — Master Administration</h1>
-            <p className="text-[11px] text-[#00D4FF]">Live PostgreSQL & Redis Metrics • Zero E2EE Plaintext Access</p>
+            <p className="text-[11px] text-[#00D4FF]">MFA Verified • Live PostgreSQL & Redis Metrics • Zero E2EE Plaintext Access</p>
           </div>
         </div>
         <div className="flex items-center gap-2">
@@ -141,8 +273,9 @@ export default function AdminPortalPage() {
           </button>
           <button
             onClick={() => {
-              localStorage.removeItem('zyro_admin_token');
+              sessionStorage.removeItem('zyro_admin_token');
               setToken(null);
+              setRecoveryCodes(null);
             }}
             className="px-3 py-1.5 rounded-lg bg-[#0F1F3D] border border-[#183058] text-xs flex items-center gap-1.5"
           >
@@ -150,6 +283,20 @@ export default function AdminPortalPage() {
           </button>
         </div>
       </header>
+
+      {recoveryCodes && recoveryCodes.length > 0 && (
+        <div className="mx-6 mt-4 p-4 rounded-2xl bg-amber-500/15 border border-amber-500/40 text-xs text-amber-100 space-y-2">
+          <div className="font-bold">Save your one-time MFA recovery codes now (shown once):</div>
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-2 font-mono">
+            {recoveryCodes.map((c) => (
+              <div key={c} className="p-2 rounded bg-[#040B1A] text-center">{c}</div>
+            ))}
+          </div>
+          <button onClick={() => setRecoveryCodes(null)} className="px-3 py-1 rounded bg-amber-500/30 font-semibold">
+            I have saved these codes
+          </button>
+        </div>
+      )}
 
       <div className="px-6 pt-4 flex flex-wrap gap-2">
         {tabs.map((item) => {

@@ -3,6 +3,7 @@ import { JwtModule } from '@nestjs/jwt';
 import { PrismaService } from './common/prisma.service';
 import { RedisService } from './common/redis.service';
 import { AuditService } from './common/audit.service';
+import { getJwtAccessSecret } from './common/config';
 import { AuthService } from './auth/auth.service';
 import { AuthController } from './auth/auth.controller';
 import { UsersController } from './users/users.controller';
@@ -16,10 +17,12 @@ import { HealthController } from './health/health.controller';
 
 @Module({
   imports: [
-    JwtModule.register({
+    JwtModule.registerAsync({
       global: true,
-      secret: process.env.JWT_ACCESS_SECRET || 'dev_access_secret_zyro_connect_change_me',
-      signOptions: { expiresIn: '15m' },
+      useFactory: () => ({
+        secret: getJwtAccessSecret(),
+        signOptions: { expiresIn: (process.env.JWT_ACCESS_TTL || '15m') as any },
+      }),
     }),
   ],
   controllers: [

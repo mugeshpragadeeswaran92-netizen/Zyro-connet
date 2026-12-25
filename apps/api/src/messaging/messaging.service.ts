@@ -6,11 +6,26 @@ import {
 } from '@nestjs/common';
 import { ConversationType, MemberRole, MessageType, ReceiptStatus } from '@prisma/client';
 import { PrismaService } from '../common/prisma.service';
+import {
+  DIRECT_E2EE_PROTOCOL,
+  FORBIDDEN_LEGACY_PROTOCOLS,
+  GROUP_E2EE_PROTOCOL,
+} from '../common/config';
 import * as crypto from 'crypto';
+
+const PRIVATE_CONVERSATION_TYPES: ConversationType[] = [
+  ConversationType.DIRECT,
+  ConversationType.GROUP,
+  ConversationType.COMMUNITY_ANNOUNCEMENT,
+];
 
 @Injectable()
 export class MessagingService {
   constructor(private readonly prisma: PrismaService) {}
+
+  isPrivateConversation(type: ConversationType): boolean {
+    return PRIVATE_CONVERSATION_TYPES.includes(type);
+  }
 
   async listConversations(userId: string) {
     const memberships = await this.prisma.conversationMember.findMany({
@@ -87,7 +102,6 @@ export class MessagingService {
   async createDirectConversation(userId: string, targetUserId: string) {
     if (userId === targetUserId) throw new BadRequestException('Cannot create a direct chat with yourself.');
 
-    // Check blocking
     const blocked = await this.prisma.blockedUser.findFirst({
       where: {
         OR: [
@@ -174,6 +188,7 @@ export class MessagingService {
         inviteCode: crypto.randomBytes(8).toString('base64url'),
         adminOnlyMessaging: params.adminOnlyMessaging ?? false,
         disappearingSeconds: params.disappearingSeconds ?? 0,
+        groupEpoch: 1,
         communityId: params.communityId || null,
         createdById: params.ownerId,
         members: {
@@ -186,14 +201,262 @@ export class MessagingService {
       include: {
         members: {
           include: {
-            user: { select: { id: true, username: true, displayName: true, avatarUrl: true, isOnline: true } },
+            user: {
+              select: {
+                id: true,
+                username: true,
+                displayName: true,
+                avatarUrl: true,
+                isOnline: true,
+                devices: { where: { isRevoked: false }, select: { id: true, deviceName: true, identityKeyPub: true } },
+              },
+            },
           },
         },
       },
     });
   }
 
+  async addGroupMember(conversationId: string, actorUserId: string, targetUserId: string) {
+    const actor = await this.assertMember(conversationId, actorUserId);
+    const conv = actor.conversation;
+    if (conv.type === ConversationType.DIRECT) {
+      throw new BadRequestException('Cannot add members to a direct 1:1 conversation.');
+    }
+    if (actor.role === MemberRole.MEMBER) {
+      throw new ForbiddenException('Only group admins or owners can add members.');
+    }
+    const target = await this.prisma.user.findUnique({ where: { id: targetUserId } });
+    if (!target || target.deletedAt || target.isSuspended) {
+      throw new NotFoundException('Target user not found or unavailable.');
+    }
+
+    await this.prisma.conversationMember.upsert({
+      where: { conversationId_userId: { conversationId, userId: targetUserId } },
+      update: {},
+      create: { conversationId, userId: targetUserId, role: MemberRole.MEMBER },
+    });
+
+    // Rotate epoch so existing members generate and distribute fresh sender keys for the new membership set
+    const updated = await this.prisma.conversation.update({
+      where: { id: conversationId },
+      data: { groupEpoch: { increment: 1 } },
+      include: {
+        members: {
+          include: {
+            user: {
+              select: {
+                id: true,
+                username: true,
+                displayName: true,
+                devices: { where: { isRevoked: false }, select: { id: true, deviceName: true, identityKeyPub: true } },
+              },
+            },
+          },
+        },
+      },
+    });
+
+    return { conversationId, groupEpoch: updated.groupEpoch, addedUserId: targetUserId, members: updated.members };
+  }
+
+  async removeGroupMember(conversationId: string, actorUserId: string, targetUserId: string) {
+    const actor = await this.assertMember(conversationId, actorUserId);
+    const conv = actor.conversation;
+    if (conv.type === ConversationType.DIRECT) {
+      throw new BadRequestException('Cannot remove members from a direct 1:1 conversation.');
+    }
+    const isSelfLeave = actorUserId === targetUserId;
+    if (!isSelfLeave && actor.role === MemberRole.MEMBER) {
+      throw new ForbiddenException('Only group admins or owners can remove other members.');
+    }
+
+    const targetMembership = await this.prisma.conversationMember.findUnique({
+      where: { conversationId_userId: { conversationId, userId: targetUserId } },
+    });
+    if (!targetMembership) throw new NotFoundException('User is not a member of this group.');
+    if (!isSelfLeave && targetMembership.role === MemberRole.OWNER) {
+      throw new ForbiddenException('Cannot remove the group owner.');
+    }
+
+    await this.prisma.conversationMember.delete({
+      where: { conversationId_userId: { conversationId, userId: targetUserId } },
+    });
+
+    // Rotate epoch so removed user NEVER receives future sender keys or messages
+    const updated = await this.prisma.conversation.update({
+      where: { id: conversationId },
+      data: { groupEpoch: { increment: 1 } },
+      select: { id: true, groupEpoch: true },
+    });
+
+    return { conversationId, groupEpoch: updated.groupEpoch, removedUserId: targetUserId };
+  }
+
+  async rotateGroupEpoch(conversationId: string, actorUserId: string) {
+    const actor = await this.assertMember(conversationId, actorUserId);
+    if (actor.conversation.type === ConversationType.DIRECT) {
+      throw new BadRequestException('Group key rotation only applies to group conversations.');
+    }
+    const updated = await this.prisma.conversation.update({
+      where: { id: conversationId },
+      data: { groupEpoch: { increment: 1 } },
+      select: { id: true, groupEpoch: true },
+    });
+    return updated;
+  }
+
+  /**
+   * Stores client-generated ECDH-wrapped group sender key envelopes for authorized active devices.
+   * The server NEVER sees the plaintext group sender key.
+   */
+  async distributeGroupKeyEnvelopes(params: {
+    conversationId: string;
+    senderUserId: string;
+    senderDeviceId: string;
+    epoch: number;
+    senderPublicKeyJwk: string;
+    envelopes: Array<{ recipientUserId: string; recipientDeviceId: string; wrappedKey: string; wrapIv: string }>;
+  }) {
+    const member = await this.assertMember(params.conversationId, params.senderUserId);
+    const conv = member.conversation;
+    if (conv.type === ConversationType.DIRECT || conv.type === ConversationType.CHANNEL) {
+      throw new BadRequestException('Sender key distribution only applies to GROUP / COMMUNITY_ANNOUNCEMENT chats.');
+    }
+    if (!params.envelopes || params.envelopes.length === 0) {
+      throw new BadRequestException('At least one recipient device key envelope is required.');
+    }
+    if (params.epoch < 1 || params.epoch > conv.groupEpoch + 1) {
+      throw new BadRequestException(`Invalid group epoch ${params.epoch} (current epoch: ${conv.groupEpoch}).`);
+    }
+
+    // Verify all recipient userIds are actual current members of this conversation
+    const currentMembers = await this.prisma.conversationMember.findMany({
+      where: { conversationId: params.conversationId },
+      select: { userId: true },
+    });
+    const memberSet = new Set(currentMembers.map((m) => m.userId));
+
+    // Verify all recipientDeviceIds are active (non-revoked) devices belonging to the stated recipientUserId
+    const recipientDeviceIds = params.envelopes.map((e) => e.recipientDeviceId);
+    const devices = await this.prisma.device.findMany({
+      where: { id: { in: recipientDeviceIds }, isRevoked: false },
+      select: { id: true, userId: true },
+    });
+    const deviceOwnerMap = new Map(devices.map((d) => [d.id, d.userId]));
+
+    for (const env of params.envelopes) {
+      if (!memberSet.has(env.recipientUserId)) {
+        throw new ForbiddenException(`Recipient user ${env.recipientUserId} is not a member of this conversation.`);
+      }
+      if (deviceOwnerMap.get(env.recipientDeviceId) !== env.recipientUserId) {
+        throw new BadRequestException(`Device ${env.recipientDeviceId} is revoked or does not belong to user ${env.recipientUserId}.`);
+      }
+      if (!env.wrappedKey || !env.wrapIv) {
+        throw new BadRequestException('Every key envelope must include wrappedKey and wrapIv.');
+      }
+    }
+
+    // Validate senderPublicKeyJwk is valid JSON public key (must never contain private "d" parameter!)
+    let parsedPub: Record<string, unknown>;
+    try {
+      parsedPub = JSON.parse(params.senderPublicKeyJwk);
+    } catch {
+      throw new BadRequestException('senderPublicKeyJwk must be valid JSON JWK.');
+    }
+    if ('d' in parsedPub) {
+      throw new BadRequestException('SECURITY REJECTION: Private key parameter "d" must NEVER be sent to the server.');
+    }
+
+    const stored = await Promise.all(
+      params.envelopes.map((env) =>
+        this.prisma.groupKeyEnvelope.upsert({
+          where: {
+            conversationId_epoch_senderDeviceId_recipientDeviceId: {
+              conversationId: params.conversationId,
+              epoch: params.epoch,
+              senderDeviceId: params.senderDeviceId,
+              recipientDeviceId: env.recipientDeviceId,
+            },
+          },
+          update: {
+            senderPublicKeyJwk: params.senderPublicKeyJwk,
+            wrappedKey: env.wrappedKey,
+            wrapIv: env.wrapIv,
+          },
+          create: {
+            conversationId: params.conversationId,
+            epoch: params.epoch,
+            senderUserId: params.senderUserId,
+            senderDeviceId: params.senderDeviceId,
+            senderPublicKeyJwk: params.senderPublicKeyJwk,
+            recipientUserId: env.recipientUserId,
+            recipientDeviceId: env.recipientDeviceId,
+            wrappedKey: env.wrappedKey,
+            wrapIv: env.wrapIv,
+          },
+          select: { id: true, epoch: true, senderDeviceId: true, recipientDeviceId: true },
+        }),
+      ),
+    );
+
+    if (params.epoch > conv.groupEpoch) {
+      await this.prisma.conversation.update({
+        where: { id: params.conversationId },
+        data: { groupEpoch: params.epoch },
+      });
+    }
+
+    return { storedCount: stored.length, epoch: params.epoch, envelopes: stored };
+  }
+
+  async getGroupKeyEnvelopesForDevice(
+    conversationId: string,
+    userId: string,
+    deviceId: string,
+    epoch?: number,
+  ) {
+    const member = await this.assertMember(conversationId, userId);
+    const conv = member.conversation;
+    const envelopes = await this.prisma.groupKeyEnvelope.findMany({
+      where: {
+        conversationId,
+        recipientUserId: userId,
+        recipientDeviceId: deviceId,
+        ...(epoch !== undefined ? { epoch } : {}),
+      },
+      orderBy: [{ epoch: 'desc' }, { createdAt: 'desc' }],
+    });
+
+    const members = await this.prisma.conversationMember.findMany({
+      where: { conversationId },
+      select: {
+        userId: true,
+        role: true,
+        user: {
+          select: {
+            id: true,
+            username: true,
+            displayName: true,
+            devices: {
+              where: { isRevoked: false },
+              select: { id: true, deviceName: true, identityKeyPub: true },
+            },
+          },
+        },
+      },
+    });
+
+    return {
+      conversationId,
+      groupEpoch: conv.groupEpoch,
+      envelopes,
+      members,
+    };
+  }
+
   async assertMember(conversationId: string, userId: string) {
+    if (!conversationId) throw new BadRequestException('conversationId is required.');
     const member = await this.prisma.conversationMember.findUnique({
       where: { conversationId_userId: { conversationId, userId } },
       include: { conversation: true },
@@ -205,7 +468,6 @@ export class MessagingService {
   async getMessages(conversationId: string, userId: string, limit = 50, before?: string) {
     await this.assertMember(conversationId, userId);
 
-    // Filter out expired disappearing messages
     const now = new Date();
     const messages = await this.prisma.message.findMany({
       where: {
@@ -230,7 +492,11 @@ export class MessagingService {
 
   /**
    * Sends a message with strict idempotency on (conversationId, senderId, clientMessageId).
-   * For E2EE conversations, server only stores ciphertext, IV, and key wraps — never plaintext!
+   * Phase 1 Security Enforcement:
+   * - Every private conversation (DIRECT, GROUP, COMMUNITY_ANNOUNCEMENT) MUST be encrypted.
+   * - plaintextContent is STRICTLY REJECTED for private conversations.
+   * - Legacy conversation-ID-derived protocol (zyro-group-envelope-v1) is STRICTLY REJECTED.
+   * - Group messages must use e2ee-sender-key-v1 with an explicit groupEpoch.
    */
   async sendMessage(params: {
     conversationId: string;
@@ -240,6 +506,7 @@ export class MessagingService {
     type?: MessageType;
     isEncrypted?: boolean;
     protocol?: string;
+    groupEpoch?: number;
     ciphertext?: string;
     iv?: string;
     keyWrapsJson?: string;
@@ -259,6 +526,43 @@ export class MessagingService {
       throw new ForbiddenException('Only group administrators can send messages in this conversation.');
     }
 
+    const isPrivate = this.isPrivateConversation(conv.type);
+
+    // Enforce encrypted-only rules BEFORE idempotency return so policy violations never pass silently
+    if (isPrivate) {
+      if (params.plaintextContent !== undefined && params.plaintextContent !== null && String(params.plaintextContent).length > 0) {
+        throw new BadRequestException('plaintextContent is strictly rejected for private conversations.');
+      }
+      if (params.isEncrypted === false) {
+        throw new BadRequestException('Private conversations require end-to-end encrypted messages (isEncrypted must be true).');
+      }
+      if (params.protocol && FORBIDDEN_LEGACY_PROTOCOLS.includes(params.protocol.toLowerCase())) {
+        throw new BadRequestException(
+          `Protocol "${params.protocol}" is insecure and rejected. Use ${conv.type === ConversationType.DIRECT ? DIRECT_E2EE_PROTOCOL : GROUP_E2EE_PROTOCOL}.`,
+        );
+      }
+      if (!params.ciphertext || !params.ciphertext.trim() || !params.iv || !params.iv.trim()) {
+        throw new BadRequestException('Encrypted messages in private conversations must provide non-empty ciphertext and iv.');
+      }
+
+      if (conv.type === ConversationType.DIRECT) {
+        if (params.protocol && params.protocol !== DIRECT_E2EE_PROTOCOL) {
+          throw new BadRequestException(`Direct conversations must use protocol "${DIRECT_E2EE_PROTOCOL}".`);
+        }
+      } else {
+        // GROUP or COMMUNITY_ANNOUNCEMENT
+        if (params.protocol !== GROUP_E2EE_PROTOCOL) {
+          throw new BadRequestException(
+            `Group conversations must use protocol "${GROUP_E2EE_PROTOCOL}" with distributed sender-key envelopes.`,
+          );
+        }
+        const effectiveEpoch = params.groupEpoch ?? conv.groupEpoch;
+        if (!Number.isInteger(effectiveEpoch) || effectiveEpoch < 1) {
+          throw new BadRequestException('Group encrypted messages must specify a valid integer groupEpoch.');
+        }
+      }
+    }
+
     // Idempotency check to prevent duplicate messages on reconnect retry
     const existing = await this.prisma.message.findUnique({
       where: {
@@ -276,10 +580,13 @@ export class MessagingService {
     });
     if (existing) return existing;
 
-    const isEncrypted = conv.type === ConversationType.CHANNEL ? false : (params.isEncrypted ?? true);
-    if (isEncrypted && (!params.ciphertext || !params.iv)) {
-      throw new BadRequestException('Encrypted messages must provide ciphertext and iv.');
-    }
+    const isEncrypted = isPrivate ? true : (params.isEncrypted ?? false);
+    const protocol =
+      conv.type === ConversationType.DIRECT
+        ? DIRECT_E2EE_PROTOCOL
+        : isPrivate
+          ? GROUP_E2EE_PROTOCOL
+          : (params.protocol || 'public-channel-plaintext');
 
     const expiresAt =
       conv.disappearingSeconds > 0 ? new Date(Date.now() + conv.disappearingSeconds * 1000) : null;
@@ -292,11 +599,12 @@ export class MessagingService {
         clientMessageId: params.clientMessageId,
         type: params.type ?? MessageType.TEXT,
         isEncrypted,
-        protocol: params.protocol || 'e2ee-ecdh-p256-aes256gcm-v1',
+        protocol,
+        groupEpoch: isPrivate && conv.type !== ConversationType.DIRECT ? (params.groupEpoch ?? conv.groupEpoch) : null,
         ciphertext: isEncrypted ? params.ciphertext : null,
         iv: isEncrypted ? params.iv : null,
         keyWrapsJson: isEncrypted ? params.keyWrapsJson : null,
-        plaintextContent: isEncrypted ? null : params.plaintextContent ?? null,
+        plaintextContent: isEncrypted ? null : (params.plaintextContent ?? null),
         replyToMessageId: params.replyToMessageId,
         forwardedFromId: params.forwardedFromId,
         isViewOnce: params.isViewOnce ?? false,
@@ -314,7 +622,7 @@ export class MessagingService {
       data: { updatedAt: new Date() },
     });
 
-    // Privacy-preserving notifications (no private message plaintext!)
+    // Privacy-preserving notifications (never contain private message plaintext)
     const otherMembers = await this.prisma.conversationMember.findMany({
       where: { conversationId: params.conversationId, userId: { not: params.senderId }, isMuted: false },
       select: { userId: true },
@@ -325,7 +633,7 @@ export class MessagingService {
           userId: m.userId,
           type: 'MESSAGE',
           title: conv.title ? `${conv.title}` : message.sender.displayName,
-          body: 'New encrypted message',
+          body: isEncrypted ? 'New encrypted message' : 'New channel update',
         })),
       });
     }
@@ -337,10 +645,13 @@ export class MessagingService {
     const msg = await this.prisma.message.findUnique({ where: { id: messageId } });
     if (!msg || msg.senderId !== userId) throw new ForbiddenException('Cannot edit this message.');
     if (msg.deletedForEveryone) throw new BadRequestException('Cannot edit a deleted message.');
+    if (!ciphertext?.trim() || !iv?.trim()) {
+      throw new BadRequestException('Edited messages must provide non-empty ciphertext and iv.');
+    }
 
     return this.prisma.message.update({
       where: { id: messageId },
-      data: { ciphertext, iv, editedAt: new Date() },
+      data: { ciphertext, iv, plaintextContent: null, editedAt: new Date() },
       include: { reactions: true, receipts: true, sender: { select: { id: true, username: true, displayName: true } } },
     });
   }

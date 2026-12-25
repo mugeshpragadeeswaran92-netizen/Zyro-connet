@@ -26,6 +26,25 @@ class EmailLoginDto {
   @IsEmail() email: string;
   @IsString() @MinLength(6) password: string;
   @IsOptional() @IsString() deviceName?: string;
+  @IsOptional() @IsString() totpCode?: string;
+  @IsOptional() @IsString() backupCode?: string;
+}
+
+class MfaSetupDto {
+  @IsString() mfaSetupToken: string;
+}
+
+class MfaEnableDto {
+  @IsString() mfaSetupToken: string;
+  @IsString() totpCode: string;
+  @IsOptional() @IsString() deviceName?: string;
+}
+
+class MfaVerifyDto {
+  @IsString() mfaChallengeToken: string;
+  @IsOptional() @IsString() totpCode?: string;
+  @IsOptional() @IsString() backupCode?: string;
+  @IsOptional() @IsString() deviceName?: string;
 }
 
 class RefreshDto {
@@ -41,7 +60,7 @@ class ApproveLinkDto {
   @IsString() token: string;
 }
 
-@ApiTags('Authentication & Devices')
+@ApiTags('Authentication, MFA & Devices')
 @Controller('auth')
 export class AuthController {
   constructor(private readonly auth: AuthService) {}
@@ -58,7 +77,22 @@ export class AuthController {
 
   @Post('login')
   login(@Body() dto: EmailLoginDto) {
-    return this.auth.loginWithEmailPassword(dto.email, dto.password, dto.deviceName);
+    return this.auth.loginWithEmailPassword(dto.email, dto.password, dto.deviceName, dto.totpCode, dto.backupCode);
+  }
+
+  @Post('mfa/setup')
+  setupMfa(@Body() dto: MfaSetupDto) {
+    return this.auth.setupAdminMfa(dto.mfaSetupToken);
+  }
+
+  @Post('mfa/enable')
+  enableMfa(@Body() dto: MfaEnableDto) {
+    return this.auth.enableAdminMfa(dto.mfaSetupToken, dto.totpCode, dto.deviceName);
+  }
+
+  @Post('mfa/verify')
+  verifyMfa(@Body() dto: MfaVerifyDto) {
+    return this.auth.verifyAdminMfaChallenge(dto);
   }
 
   @Post('refresh')

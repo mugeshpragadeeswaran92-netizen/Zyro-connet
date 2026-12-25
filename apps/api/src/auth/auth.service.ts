@@ -9,10 +9,19 @@ import {
 import { JwtService } from '@nestjs/jwt';
 import * as bcrypt from 'bcryptjs';
 import * as crypto from 'crypto';
+import { AdminRole } from '@prisma/client';
 import { PrismaService } from '../common/prisma.service';
 import { RedisService } from '../common/redis.service';
 import { AuditService } from '../common/audit.service';
-import { AdminRole } from '@prisma/client';
+import { getJwtAccessSecret } from '../common/config';
+import {
+  buildOtpAuthUri,
+  decryptMfaSecret,
+  encryptMfaSecret,
+  generateBackupCodes,
+  generateTotpSecret,
+  verifyTotp,
+} from '../common/totp';
 
 function sha256(val: string): string {
   return crypto.createHash('sha256').update(val).digest('hex');
@@ -39,11 +48,9 @@ export class AuthService {
   ) {}
 
   private get accessSecret() {
-    return process.env.JWT_ACCESS_SECRET || 'dev_access_secret_zyro_connect_change_me';
+    return getJwtAccessSecret();
   }
-  private get refreshSecret() {
-    return process.env.JWT_REFRESH_SECRET || 'dev_refresh_secret_zyro_connect_change_me';
-  }
+
   private get isDevOtpEnabled() {
     return process.env.NODE_ENV !== 'production' && process.env.DEV_ALLOW_TEST_OTP !== 'false';
   }
@@ -69,10 +76,9 @@ export class AuthService {
     });
 
     const smsProvider = process.env.SMS_PROVIDER || 'dev_log';
-    if (smsProvider === 'dev_log') {
-      this.logger.log(`[DEV SMS OTP] To ${phoneE164}: ${code} (expires in ${ttlSeconds}s)`);
+    if (smsProvider === 'dev_log' && process.env.NODE_ENV !== 'production') {
+      this.logger.log(`[DEV SMS OTP] To ${phoneE164}: code issued (expires in ${ttlSeconds}s)`);
     }
-    // External adapters (Twilio / MSG91) can be plugged in here once credentials are configured.
 
     const existingUser = await this.prisma.user.findUnique({
       where: { phoneE164 },
@@ -85,8 +91,9 @@ export class AuthService {
       expiresInSeconds: ttlSeconds,
       isExistingUser: Boolean(existingUser),
       provider: smsProvider,
-      // Explicitly labeled development-only OTP preview
-      ...(this.isDevOtpEnabled ? { devOtpCode: code, devModeNotice: 'Development mode only. Configure Twilio or MSG91 for real SMS.' } : {}),
+      ...(this.isDevOtpEnabled
+        ? { devOtpCode: code, devModeNotice: 'Development mode only. Configure Twilio or MSG91 for real SMS.' }
+        : {}),
     };
   }
 
@@ -170,16 +177,57 @@ export class AuthService {
       throw new ForbiddenException('This account is suspended or deactivated.');
     }
 
+    // Admin accounts cannot bypass MFA via OTP login
+    if (user.role !== AdminRole.USER) {
+      if (user.mfaEnabled) {
+        const mfaChallengeToken = await this.signScopedMfaToken(user.id, user.username, user.role, 'mfa_challenge');
+        return { mfaRequired: true, mfaChallengeToken, user: { id: user.id, username: user.username, role: user.role } };
+      }
+      const mfaSetupToken = await this.signScopedMfaToken(user.id, user.username, user.role, 'mfa_setup');
+      return { mfaSetupRequired: true, mfaSetupToken, user: { id: user.id, username: user.username, role: user.role } };
+    }
+
     return this.createDeviceAndSession({
       user,
       deviceName: params.deviceName || 'ZYRO Web Client',
       deviceType: params.deviceType || 'WEB',
       identityKeyPub: params.identityKeyPub || JSON.stringify({ pending: true }),
       signingKeyPub: params.signingKeyPub,
+      mfaVerified: false,
     });
   }
 
-  async loginWithEmailPassword(email: string, password: string, deviceName = 'ZYRO Admin Portal') {
+  private async signScopedMfaToken(
+    userId: string,
+    username: string,
+    role: AdminRole,
+    tokenType: 'mfa_challenge' | 'mfa_setup',
+  ): Promise<string> {
+    return this.jwtService.signAsync(
+      { sub: userId, username, role, deviceId: 'mfa_pending', sessionId: 'mfa_pending', tokenType, mfaVerified: false },
+      { secret: this.accessSecret, expiresIn: '5m' },
+    );
+  }
+
+  private async verifyScopedMfaToken(token: string, expected: 'mfa_challenge' | 'mfa_setup') {
+    try {
+      const payload = await this.jwtService.verifyAsync<any>(token, { secret: this.accessSecret });
+      if (payload.tokenType !== expected) {
+        throw new UnauthorizedException('Invalid MFA token scope.');
+      }
+      return payload as { sub: string; username: string; role: AdminRole };
+    } catch {
+      throw new UnauthorizedException('Invalid or expired MFA token.');
+    }
+  }
+
+  async loginWithEmailPassword(
+    email: string,
+    password: string,
+    deviceName = 'ZYRO Admin Portal',
+    totpCode?: string,
+    backupCode?: string,
+  ) {
     const user = await this.prisma.user.findUnique({ where: { email: email.trim().toLowerCase() } });
     if (!user || !user.passwordHash) {
       throw new UnauthorizedException('Invalid email or password.');
@@ -189,29 +237,240 @@ export class AuthService {
     }
     const ok = await bcrypt.compare(password, user.passwordHash);
     if (!ok) {
+      await this.audit.log({
+        actorId: user.id,
+        action: 'PASSWORD_LOGIN_FAILED',
+        entityType: 'User',
+        entityId: user.id,
+        metadata: { role: user.role },
+      });
       throw new UnauthorizedException('Invalid email or password.');
     }
+
+    // Administrator accounts MUST complete MFA verification before receiving an access token
+    if (user.role !== AdminRole.USER) {
+      if (!user.mfaEnabled) {
+        const mfaSetupToken = await this.signScopedMfaToken(user.id, user.username, user.role, 'mfa_setup');
+        return {
+          mfaSetupRequired: true,
+          mfaSetupToken,
+          message: 'Administrator MFA enrollment is required before accessing the Admin Portal.',
+          user: { id: user.id, username: user.username, role: user.role },
+        };
+      }
+
+      if (!totpCode && !backupCode) {
+        const mfaChallengeToken = await this.signScopedMfaToken(user.id, user.username, user.role, 'mfa_challenge');
+        return {
+          mfaRequired: true,
+          mfaChallengeToken,
+          message: 'Enter your 6-digit authenticator TOTP code or a recovery backup code.',
+          user: { id: user.id, username: user.username, role: user.role },
+        };
+      }
+
+      await this.verifyAdminMfaFactor(user, totpCode, backupCode);
+    }
+
     await this.audit.log({
       actorId: user.id,
       action: 'PASSWORD_LOGIN',
       entityType: 'User',
       entityId: user.id,
-      metadata: { role: user.role },
+      metadata: { role: user.role, mfaVerified: user.role !== AdminRole.USER },
     });
+
     return this.createDeviceAndSession({
       user,
       deviceName,
       deviceType: 'WEB',
       identityKeyPub: JSON.stringify({ adminPortal: true }),
+      mfaVerified: user.role !== AdminRole.USER,
     });
   }
 
+  async setupAdminMfa(mfaSetupToken: string) {
+    const payload = await this.verifyScopedMfaToken(mfaSetupToken, 'mfa_setup');
+    const user = await this.prisma.user.findUnique({ where: { id: payload.sub } });
+    if (!user || user.role === AdminRole.USER) {
+      throw new ForbiddenException('MFA setup is only available for administrator accounts here.');
+    }
+    if (user.mfaEnabled) {
+      throw new ConflictException('MFA is already enabled for this administrator account.');
+    }
+
+    const secret = generateTotpSecret();
+    const encrypted = encryptMfaSecret(secret);
+    await this.prisma.user.update({
+      where: { id: user.id },
+      data: { mfaSecretEnc: encrypted },
+    });
+
+    const otpauthUri = buildOtpAuthUri(secret, user.email || user.username);
+    return {
+      secret,
+      otpauthUri,
+      issuer: 'ZYRO Connect Admin',
+      account: user.email || user.username,
+    };
+  }
+
+  async enableAdminMfa(mfaSetupToken: string, totpCode: string, deviceName = 'ZYRO Admin Portal') {
+    const payload = await this.verifyScopedMfaToken(mfaSetupToken, 'mfa_setup');
+    const user = await this.prisma.user.findUnique({ where: { id: payload.sub } });
+    if (!user || !user.mfaSecretEnc) {
+      throw new BadRequestException('Call /auth/mfa/setup first to generate an authenticator secret.');
+    }
+    if (user.mfaEnabled) {
+      throw new ConflictException('MFA is already enabled.');
+    }
+
+    const secret = decryptMfaSecret(user.mfaSecretEnc);
+    const matchedStep = verifyTotp(secret, totpCode);
+    if (matchedStep === null) {
+      throw new UnauthorizedException('Invalid 6-digit TOTP verification code.');
+    }
+
+    const backupCodes = generateBackupCodes(8);
+    const backupCodeHashes = await Promise.all(backupCodes.map((c) => bcrypt.hash(c, 10)));
+
+    const updated = await this.prisma.user.update({
+      where: { id: user.id },
+      data: {
+        mfaEnabled: true,
+        mfaBackupCodeHashes: backupCodeHashes,
+      },
+    });
+
+    await this.redis.set(`mfa_used:${user.id}:${matchedStep}`, '1', 120);
+    await this.audit.log({
+      actorId: user.id,
+      action: 'ADMIN_MFA_ENABLED',
+      entityType: 'User',
+      entityId: user.id,
+    });
+
+    const session = await this.createDeviceAndSession({
+      user: updated,
+      deviceName,
+      deviceType: 'WEB',
+      identityKeyPub: JSON.stringify({ adminPortal: true }),
+      mfaVerified: true,
+    });
+
+    return {
+      ...session,
+      mfaEnabled: true,
+      backupCodes,
+      backupCodesNotice: 'Store these one-time recovery codes safely. They will not be shown again.',
+    };
+  }
+
+  async verifyAdminMfaChallenge(params: {
+    mfaChallengeToken: string;
+    totpCode?: string;
+    backupCode?: string;
+    deviceName?: string;
+  }) {
+    const payload = await this.verifyScopedMfaToken(params.mfaChallengeToken, 'mfa_challenge');
+    const user = await this.prisma.user.findUnique({ where: { id: payload.sub } });
+    if (!user || !user.mfaEnabled || user.isSuspended || user.deletedAt) {
+      throw new UnauthorizedException('MFA verification unavailable for this account.');
+    }
+
+    await this.verifyAdminMfaFactor(user, params.totpCode, params.backupCode);
+
+    await this.audit.log({
+      actorId: user.id,
+      action: 'ADMIN_MFA_VERIFIED',
+      entityType: 'User',
+      entityId: user.id,
+      metadata: { method: params.totpCode ? 'totp' : 'backup_code' },
+    });
+
+    return this.createDeviceAndSession({
+      user,
+      deviceName: params.deviceName || 'ZYRO Admin Portal',
+      deviceType: 'WEB',
+      identityKeyPub: JSON.stringify({ adminPortal: true }),
+      mfaVerified: true,
+    });
+  }
+
+  private async verifyAdminMfaFactor(
+    user: { id: string; mfaSecretEnc: string | null; mfaBackupCodeHashes: string[] },
+    totpCode?: string,
+    backupCode?: string,
+  ) {
+    // Rate limit MFA attempts: max 8 attempts per 5 minutes
+    const rateKey = `mfa_rate:${user.id}`;
+    const count = await this.redis.incrWithExpiry(rateKey, 300);
+    if (count > 8) {
+      throw new ForbiddenException('Too many MFA attempts. Wait 5 minutes before retrying.');
+    }
+
+    if (totpCode) {
+      if (!user.mfaSecretEnc) {
+        throw new UnauthorizedException('MFA secret is not configured.');
+      }
+      const secret = decryptMfaSecret(user.mfaSecretEnc);
+      const matchedStep = verifyTotp(secret, totpCode);
+      if (matchedStep === null) {
+        throw new UnauthorizedException('Invalid TOTP code.');
+      }
+      // Replay protection: reject reuse of a TOTP code within its validity window
+      const replayKey = `mfa_used:${user.id}:${matchedStep}`;
+      const alreadyUsed = await this.redis.get(replayKey);
+      if (alreadyUsed) {
+        throw new UnauthorizedException('TOTP code has already been used. Wait for the next code.');
+      }
+      await this.redis.set(replayKey, '1', 120);
+      return;
+    }
+
+    if (backupCode) {
+      const normalized = backupCode.trim().toUpperCase();
+      let matchedIndex = -1;
+      for (let i = 0; i < user.mfaBackupCodeHashes.length; i++) {
+        if (await bcrypt.compare(normalized, user.mfaBackupCodeHashes[i])) {
+          matchedIndex = i;
+          break;
+        }
+      }
+      if (matchedIndex === -1) {
+        throw new UnauthorizedException('Invalid backup recovery code.');
+      }
+      // Single-use backup code: remove hash after consumption
+      const remaining = user.mfaBackupCodeHashes.filter((_, idx) => idx !== matchedIndex);
+      await this.prisma.user.update({
+        where: { id: user.id },
+        data: { mfaBackupCodeHashes: remaining },
+      });
+      return;
+    }
+
+    throw new BadRequestException('Provide either totpCode or backupCode.');
+  }
+
   private async createDeviceAndSession(params: {
-    user: { id: string; username: string; displayName: string; role: AdminRole; email: string | null; avatarUrl: string | null; bio: string; accountMode: string; preferredLocale: string; aiEnabled: boolean };
+    user: {
+      id: string;
+      username: string;
+      displayName: string;
+      role: AdminRole;
+      email: string | null;
+      avatarUrl: string | null;
+      bio: string;
+      accountMode: string;
+      preferredLocale: string;
+      aiEnabled: boolean;
+      mfaEnabled?: boolean;
+    };
     deviceName: string;
     deviceType: string;
     identityKeyPub: string;
     signingKeyPub?: string;
+    mfaVerified: boolean;
     ipAddress?: string;
     userAgent?: string;
   }) {
@@ -247,6 +506,8 @@ export class AuthService {
         role: params.user.role,
         deviceId: device.id,
         sessionId: session.id,
+        mfaVerified: params.mfaVerified,
+        tokenType: 'access',
       },
       { secret: this.accessSecret, expiresIn: (process.env.JWT_ACCESS_TTL || '15m') as any },
     );
@@ -265,6 +526,7 @@ export class AuthService {
       refreshToken: rawRefresh,
       deviceId: device.id,
       sessionId: session.id,
+      mfaVerified: params.mfaVerified,
       user: {
         id: params.user.id,
         username: params.user.username,
@@ -275,6 +537,7 @@ export class AuthService {
         accountMode: params.user.accountMode,
         preferredLocale: params.user.preferredLocale,
         aiEnabled: params.user.aiEnabled,
+        mfaEnabled: Boolean(params.user.mfaEnabled),
       },
     };
   }
@@ -285,8 +548,21 @@ export class AuthService {
       where: { refreshTokenHash: hash },
       include: { user: true, device: true },
     });
-    if (!session || session.revokedAt || session.device.isRevoked || new Date() > session.expiresAt) {
+    if (
+      !session ||
+      session.revokedAt ||
+      session.device.isRevoked ||
+      session.user.isSuspended ||
+      session.user.deletedAt ||
+      new Date() > session.expiresAt
+    ) {
       throw new UnauthorizedException('Refresh token invalid, revoked, or expired.');
+    }
+
+    // Admin refresh requires MFA to remain enabled
+    const mfaVerified = session.user.role !== AdminRole.USER ? session.user.mfaEnabled : false;
+    if (session.user.role !== AdminRole.USER && !session.user.mfaEnabled) {
+      throw new UnauthorizedException('Administrator MFA must be configured to refresh session.');
     }
 
     const newRaw = crypto.randomBytes(48).toString('hex');
@@ -305,11 +581,13 @@ export class AuthService {
         role: session.user.role,
         deviceId: session.deviceId,
         sessionId: session.id,
+        mfaVerified,
+        tokenType: 'access',
       },
       { secret: this.accessSecret, expiresIn: (process.env.JWT_ACCESS_TTL || '15m') as any },
     );
 
-    return { accessToken, refreshToken: newRaw, deviceId: session.deviceId };
+    return { accessToken, refreshToken: newRaw, deviceId: session.deviceId, mfaVerified };
   }
 
   async listDevices(userId: string) {
@@ -341,6 +619,21 @@ export class AuthService {
       where: { deviceId, userId },
       data: { revokedAt: new Date() },
     });
+
+    // Bump groupEpoch on every group conversation this user belongs to so remaining clients rotate sender keys
+    const memberships = await this.prisma.conversationMember.findMany({
+      where: { userId },
+      select: { conversationId: true, conversation: { select: { type: true } } },
+    });
+    for (const m of memberships) {
+      if (m.conversation.type === 'GROUP' || m.conversation.type === 'COMMUNITY_ANNOUNCEMENT') {
+        await this.prisma.conversation.update({
+          where: { id: m.conversationId },
+          data: { groupEpoch: { increment: 1 } },
+        });
+      }
+    }
+
     await this.audit.log({
       actorId: userId,
       action: 'DEVICE_REVOKED',
@@ -391,13 +684,23 @@ export class AuthService {
         createdAt: true,
         privacySettings: true,
         devices: { select: { id: true, deviceName: true, deviceType: true, createdAt: true, isRevoked: true } },
-        contactsOwned: { select: { alias: true, isFavorite: true, createdAt: true, contactUser: { select: { username: true, displayName: true } } } },
-        memberships: { select: { role: true, joinedAt: true, conversation: { select: { id: true, type: true, title: true } } } },
+        contactsOwned: {
+          select: {
+            alias: true,
+            isFavorite: true,
+            createdAt: true,
+            contactUser: { select: { username: true, displayName: true } },
+          },
+        },
+        memberships: {
+          select: { role: true, joinedAt: true, conversation: { select: { id: true, type: true, title: true } } },
+        },
       },
     });
     return {
       exportedAt: new Date().toISOString(),
-      notice: 'Private message plaintext is never stored on ZYRO Connect servers. Export encrypted history locally from your device.',
+      notice:
+        'Private message plaintext is never stored on ZYRO Connect servers. Export encrypted history locally from your device.',
       data: user,
     };
   }

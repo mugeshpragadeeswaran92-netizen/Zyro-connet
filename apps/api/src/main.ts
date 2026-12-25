@@ -5,44 +5,56 @@ import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import helmet from 'helmet';
 import cookieParser from 'cookie-parser';
 import { AppModule } from './app.module';
+import { assertSecurityConfig, isOriginAllowed, isProduction } from './common/config';
 
 async function bootstrap() {
+  // Refuse to start in production when required secrets or CORS allowlist are missing/weak
+  assertSecurityConfig();
+
   const app = await NestFactory.create(AppModule);
 
   app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
   app.use(cookieParser());
   app.enableCors({
-    origin: (process.env.CORS_ORIGINS || 'http://localhost:3000,http://localhost:3001')
-      .split(',')
-      .map((s) => s.trim()),
+    origin: (origin, callback) => {
+      if (isOriginAllowed(origin)) {
+        callback(null, true);
+      } else {
+        callback(new Error(`Origin ${origin} not allowed by CORS policy`), false);
+      }
+    },
     credentials: true,
   });
 
   app.useGlobalPipes(
     new ValidationPipe({
       whitelist: true,
-      forbidNonWhitelisted: false,
+      forbidNonWhitelisted: true,
       transform: true,
     }),
   );
 
   app.setGlobalPrefix('api', { exclude: ['health'] });
 
-  const swaggerConfig = new DocumentBuilder()
-    .setTitle('ZYRO Connect API')
-    .setDescription(
-      'Connect Beyond Boundaries. REST API for ZYRO Connect messaging, E2EE key bundles, WebRTC signaling, communities, channels, student/business modes, ZYRO AI consent layer, and Master Administration.',
-    )
-    .setVersion('0.1.0')
-    .addBearerAuth()
-    .build();
-  const document = SwaggerModule.createDocument(app, swaggerConfig);
-  SwaggerModule.setup('api/docs', app, document);
+  if (!isProduction() || process.env.ENABLE_SWAGGER === 'true') {
+    const swaggerConfig = new DocumentBuilder()
+      .setTitle('ZYRO Connect API')
+      .setDescription(
+        'Connect Beyond Boundaries. REST API for ZYRO Connect messaging, E2EE key bundles, sender-key group envelopes, WebRTC signaling, communities, channels, student/business modes, ZYRO AI consent layer, and MFA-protected Master Administration.',
+      )
+      .setVersion('0.2.0-phase1')
+      .addBearerAuth()
+      .build();
+    const document = SwaggerModule.createDocument(app, swaggerConfig);
+    SwaggerModule.setup('api/docs', app, document);
+  }
 
   const port = parseInt(process.env.PORT || '4000', 10);
   await app.listen(port);
-  console.log(`🚀 ZYRO Connect API listening on http://localhost:${port}`);
-  console.log(`📚 OpenAPI Swagger docs at http://localhost:${port}/api/docs`);
+  console.log(`🚀 ZYRO Connect API v0.2-phase1 listening on http://localhost:${port}`);
 }
 
-bootstrap();
+bootstrap().catch((err) => {
+  console.error('❌ ZYRO Connect API failed to start:', err?.message || err);
+  process.exit(1);
+});

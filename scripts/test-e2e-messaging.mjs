@@ -254,7 +254,7 @@ async function run() {
       method: 'POST',
       body: JSON.stringify({
         email: process.env.SEED_ADMIN_EMAIL || 'admin@zyroconnect.local',
-        password: process.env.SEED_ADMIN_PASSWORD || 'ZyroAdmin!Dev2026ChangeMe',
+        password: process.env.SEED_ADMIN_PASSWORD || '',
       }),
     });
     assert.equal(login.ok, true, JSON.stringify(login.body));

@@ -40,7 +40,19 @@ import {
 } from 'lucide-react';
 import { analyzeMessageForScam, getLocaleDir, t, type SafetyNumberResult } from '@zyro/shared';
 import { apiFetch, clearAuthSession, getAccessToken, WS_BASE } from '@/lib/api';
-import { computeSafetyNumber, decryptMessage, encryptMessage, getOrCreateIdentityKeyPair } from '@/lib/e2ee';
+import {
+  GROUP_E2EE_PROTOCOL,
+  computeSafetyNumber,
+  createAndWrapGroupSenderKey,
+  decryptMessage,
+  decryptWithGroupSenderKey,
+  encryptMessage,
+  encryptWithGroupSenderKey,
+  getOrCreateIdentityKeyPair,
+  getStoredGroupSenderKey,
+  unwrapAndStoreGroupSenderKey,
+  type RecipientDeviceBundle,
+} from '@/lib/e2ee';
 import { cacheMessages, enqueueOutbox, getCachedMessages, getDraft, listOutbox, removeFromOutbox, saveDraft } from '@/lib/idb';
 import { AuthScreen } from './AuthScreen';
 import { CallsPanel, CommunitiesPanel, EcosystemModesPanel, SettingsPanel, UpdatesPanel, ZyroAiPanel } from './EcosystemPanels';
@@ -150,6 +162,61 @@ export function ZyroApp() {
     }
   }, []);
 
+  const ensureGroupSenderKey = useCallback(async (convId: string, epoch: number, senderDeviceId?: string) => {
+    const myDeviceId = typeof window !== 'undefined' ? localStorage.getItem('zyro_device_id') || '' : '';
+    const targetSenderDevice = senderDeviceId || myDeviceId;
+    if (!targetSenderDevice) return null;
+
+    const cached = await getStoredGroupSenderKey(convId, epoch, targetSenderDevice);
+    if (cached) return cached;
+
+    const keyState = await apiFetch(`/conversations/${convId}/keys?epoch=${epoch}`);
+    const match = (keyState.envelopes || []).find(
+      (e: any) => e.epoch === epoch && e.senderDeviceId === targetSenderDevice,
+    );
+    if (match) {
+      return unwrapAndStoreGroupSenderKey({
+        conversationId: convId,
+        epoch: match.epoch,
+        senderDeviceId: match.senderDeviceId,
+        senderPublicKeyJwk: match.senderPublicKeyJwk,
+        wrappedKey: match.wrappedKey,
+        wrapIv: match.wrapIv,
+      });
+    }
+
+    if (targetSenderDevice === myDeviceId) {
+      const recipients: RecipientDeviceBundle[] = [];
+      for (const m of keyState.members || []) {
+        for (const d of m.user?.devices || []) {
+          recipients.push({
+            userId: m.userId,
+            deviceId: d.id,
+            identityKeyPub: d.identityKeyPub,
+          });
+        }
+      }
+      if (recipients.length === 0) return null;
+      const created = await createAndWrapGroupSenderKey({
+        conversationId: convId,
+        epoch,
+        senderDeviceId: myDeviceId,
+        recipients,
+      });
+      await apiFetch(`/conversations/${convId}/keys/distribute`, {
+        method: 'POST',
+        body: JSON.stringify({
+          epoch,
+          senderPublicKeyJwk: created.senderPublicKeyJwk,
+          envelopes: created.envelopes,
+        }),
+      });
+      return created.senderKey;
+    }
+
+    return null;
+  }, []);
+
   const decryptMessageList = useCallback(
     async (list: any[], convId: string, pubKey: string | null) => {
       const entries: Record<string, string> = {};
@@ -159,12 +226,26 @@ export function ZyroApp() {
         } else if (!m.isEncrypted) {
           entries[m.id] = m.plaintextContent || '';
         } else if (m.ciphertext && m.iv) {
-          entries[m.id] = await decryptMessage(m.ciphertext, m.iv, convId, m.protocol, pubKey);
+          if (m.protocol === GROUP_E2EE_PROTOCOL) {
+            try {
+              const epoch = m.groupEpoch || 1;
+              const senderKey = await ensureGroupSenderKey(convId, epoch, m.senderDeviceId);
+              if (senderKey) {
+                entries[m.id] = await decryptWithGroupSenderKey(m.ciphertext, m.iv, senderKey);
+              } else {
+                entries[m.id] = '[Encrypted group message — awaiting epoch sender key]';
+              }
+            } catch {
+              entries[m.id] = '[Encrypted group message — sender key unavailable or rotated]';
+            }
+          } else {
+            entries[m.id] = await decryptMessage(m.ciphertext, m.iv, convId, m.protocol, pubKey);
+          }
         }
       }
       setDecryptedMap((prev) => ({ ...prev, ...entries }));
     },
-    [],
+    [ensureGroupSenderKey],
   );
 
   // Socket.IO connection & offline queue flush
@@ -320,12 +401,31 @@ export function ZyroApp() {
     return () => clearTimeout(id);
   }, [userSearchQ]);
 
+  async function encryptForActiveConversation(plaintext: string): Promise<{
+    ciphertext: string;
+    iv: string;
+    protocol: string;
+    groupEpoch?: number;
+  }> {
+    if (!activeConvId) throw new Error('No active conversation.');
+    if (activeConv?.type === 'GROUP' || activeConv?.type === 'COMMUNITY_ANNOUNCEMENT') {
+      const epoch = activeConv.groupEpoch || 1;
+      const senderKey = await ensureGroupSenderKey(activeConvId, epoch);
+      if (!senderKey) {
+        throw new Error('Could not establish group sender key for authorized member devices.');
+      }
+      const res = await encryptWithGroupSenderKey(plaintext, senderKey);
+      return { ...res, groupEpoch: epoch };
+    }
+    return encryptMessage(plaintext, activeConvId, peerPubKey);
+  }
+
   async function handleSendMessage(e: React.FormEvent) {
     e.preventDefault();
     if (!composer.trim() || !activeConvId) return;
 
     const plaintext = composer.trim();
-    const { ciphertext, iv, protocol } = await encryptMessage(plaintext, activeConvId, peerPubKey);
+    const { ciphertext, iv, protocol, groupEpoch } = await encryptForActiveConversation(plaintext);
 
     if (editingMsg) {
       const updated = await apiFetch(`/conversations/messages/${editingMsg.id}`, {
@@ -347,6 +447,7 @@ export function ZyroApp() {
       ciphertext,
       iv,
       protocol,
+      ...(groupEpoch ? { groupEpoch } : {}),
       type: 'TEXT',
       replyToMessageId: replyTo?.id,
     };
@@ -385,13 +486,14 @@ export function ZyroApp() {
     form.append('isEncrypted', 'true');
     const rec = await apiFetch('/ecosystem/media/upload', { method: 'POST', body: form });
     const desc = `📎 Attachment: ${rec.fileName} (${(rec.sizeBytes / 1024).toFixed(1)} KB)`;
-    const { ciphertext, iv, protocol } = await encryptMessage(desc, activeConvId, peerPubKey);
+    const { ciphertext, iv, protocol, groupEpoch } = await encryptForActiveConversation(desc);
     socketRef.current?.emit('message:send', {
       conversationId: activeConvId,
       clientMessageId: crypto.randomUUID(),
       ciphertext,
       iv,
       protocol,
+      ...(groupEpoch ? { groupEpoch } : {}),
       type: file.type.startsWith('image/') ? 'IMAGE' : file.type.startsWith('video/') ? 'VIDEO' : 'DOCUMENT',
     });
   }

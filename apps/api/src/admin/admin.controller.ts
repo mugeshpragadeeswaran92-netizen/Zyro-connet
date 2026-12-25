@@ -4,7 +4,7 @@ import { AdminRole, BusinessVerificationStatus, ReportStatus } from '@prisma/cli
 import { PrismaService } from '../common/prisma.service';
 import { RedisService } from '../common/redis.service';
 import { AuditService } from '../common/audit.service';
-import { AuthUserPayload, CurrentUser, JwtAuthGuard, Roles, RolesGuard } from '../common/auth.guards';
+import { AuthUserPayload, CurrentUser, JwtAuthGuard, RequireMfa, Roles, RolesGuard } from '../common/auth.guards';
 
 const ADMIN_ROLES = [
   AdminRole.SUPER_ADMIN,
@@ -19,6 +19,7 @@ const ADMIN_ROLES = [
 @ApiBearerAuth()
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Roles(...ADMIN_ROLES)
+@RequireMfa()
 @Controller('admin')
 export class AdminController {
   constructor(

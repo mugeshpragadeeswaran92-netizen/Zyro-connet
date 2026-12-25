@@ -1,7 +1,8 @@
 import { Body, Controller, Delete, Get, Param, Patch, Post, Query, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { MessageType } from '@prisma/client';
-import { IsArray, IsBoolean, IsEnum, IsNumber, IsOptional, IsString } from 'class-validator';
+import { Type } from 'class-transformer';
+import { IsArray, IsBoolean, IsEnum, IsInt, IsNumber, IsOptional, IsString, Min, ValidateNested } from 'class-validator';
 import { MessagingService } from './messaging.service';
 import { AuthUserPayload, CurrentUser, JwtAuthGuard } from '../common/auth.guards';
 import { PrismaService } from '../common/prisma.service';
@@ -19,11 +20,29 @@ class CreateGroupDto {
   @IsOptional() @IsNumber() disappearingSeconds?: number;
 }
 
+class AddMemberDto {
+  @IsString() userId: string;
+}
+
+class KeyEnvelopeDto {
+  @IsString() recipientUserId: string;
+  @IsString() recipientDeviceId: string;
+  @IsString() wrappedKey: string;
+  @IsString() wrapIv: string;
+}
+
+class DistributeGroupKeysDto {
+  @IsInt() @Min(1) epoch: number;
+  @IsString() senderPublicKeyJwk: string;
+  @IsArray() @ValidateNested({ each: true }) @Type(() => KeyEnvelopeDto) envelopes: KeyEnvelopeDto[];
+}
+
 class SendMessageDto {
   @IsString() clientMessageId: string;
   @IsOptional() @IsEnum(MessageType) type?: MessageType;
   @IsOptional() @IsBoolean() isEncrypted?: boolean;
   @IsOptional() @IsString() protocol?: string;
+  @IsOptional() @IsInt() @Min(1) groupEpoch?: number;
   @IsOptional() @IsString() ciphertext?: string;
   @IsOptional() @IsString() iv?: string;
   @IsOptional() @IsString() keyWrapsJson?: string;
@@ -71,6 +90,51 @@ export class MessagingController {
   @Post('group')
   createGroup(@CurrentUser() user: AuthUserPayload, @Body() dto: CreateGroupDto) {
     return this.messaging.createGroup({ ownerId: user.sub, ...dto });
+  }
+
+  @Post(':id/members')
+  addMember(@CurrentUser() user: AuthUserPayload, @Param('id') id: string, @Body() dto: AddMemberDto) {
+    return this.messaging.addGroupMember(id, user.sub, dto.userId);
+  }
+
+  @Delete(':id/members/:userId')
+  removeMember(@CurrentUser() user: AuthUserPayload, @Param('id') id: string, @Param('userId') targetUserId: string) {
+    return this.messaging.removeGroupMember(id, user.sub, targetUserId);
+  }
+
+  @Post(':id/keys/rotate')
+  rotateGroupEpoch(@CurrentUser() user: AuthUserPayload, @Param('id') id: string) {
+    return this.messaging.rotateGroupEpoch(id, user.sub);
+  }
+
+  @Post(':id/keys/distribute')
+  distributeKeys(
+    @CurrentUser() user: AuthUserPayload,
+    @Param('id') id: string,
+    @Body() dto: DistributeGroupKeysDto,
+  ) {
+    return this.messaging.distributeGroupKeyEnvelopes({
+      conversationId: id,
+      senderUserId: user.sub,
+      senderDeviceId: user.deviceId,
+      epoch: dto.epoch,
+      senderPublicKeyJwk: dto.senderPublicKeyJwk,
+      envelopes: dto.envelopes,
+    });
+  }
+
+  @Get(':id/keys')
+  getGroupKeys(
+    @CurrentUser() user: AuthUserPayload,
+    @Param('id') id: string,
+    @Query('epoch') epoch?: string,
+  ) {
+    return this.messaging.getGroupKeyEnvelopesForDevice(
+      id,
+      user.sub,
+      user.deviceId,
+      epoch ? parseInt(epoch, 10) : undefined,
+    );
   }
 
   @Get(':id/messages')

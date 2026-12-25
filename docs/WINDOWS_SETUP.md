@@ -35,5 +35,5 @@ pnpm dev:admin    # http://localhost:3001
 ```
 
 ## Development Credentials
-- **Admin Portal** (`http://localhost:3001`): `admin@zyroconnect.local` / `ZyroAdmin!Dev2026ChangeMe` (change immediately before production).
+- **Admin Portal** (`http://localhost:3001`): Set `SEED_ADMIN_EMAIL` and a strong `SEED_ADMIN_PASSWORD` in `.env` (in production also set `ALLOW_ADMIN_BOOTSTRAP=true`). No default credentials are shipped. TOTP MFA enrollment is required on first login.
 - **Web App OTP**: Shown inside the UI banner when `DEV_ALLOW_TEST_OTP=true` and `NODE_ENV=development`.
