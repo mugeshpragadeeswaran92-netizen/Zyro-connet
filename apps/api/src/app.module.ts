@@ -14,9 +14,11 @@ import { SocialController } from './social/social.controller';
 import { EcosystemController } from './ecosystem/ecosystem.controller';
 import { AdminController } from './admin/admin.controller';
 import { HealthController } from './health/health.controller';
+import { DriveModule } from './drive/drive.module';
 
 @Module({
   imports: [
+    DriveModule,
     JwtModule.registerAsync({
       global: true,
       useFactory: () => ({

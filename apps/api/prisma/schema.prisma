@@ -148,6 +148,11 @@ model User {
   pollVotes           PollVote[]
   aiUsageLogs         AiUsageLog[]
   passwordResets      PasswordResetToken[]
+  googleAccountLink   GoogleAccountLink?
+  driveFiles          DriveFileRecord[]
+  quotaReservations   StorageQuotaReservation[]
+  chatBackups         ChatBackupManifest[]
+  quotaAlerts         QuotaAlertEvent[]
 
   @@index([username])
   @@index([phoneE164])
@@ -864,3 +869,189 @@ model Notification {
 
   @@index([userId, isRead])
 }
+
+// --- V2.4 Zero-Cost Hybrid Storage (Google Drive + 1 GB Quota + Encrypted Backups) ---
+
+model GoogleAccountLink {
+  id                    String    @id @default(uuid())
+  userId                String    @unique
+  user                  User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  googleSub             String?   @unique
+  googleEmail           String?
+  signInLinkedAt        DateTime?
+  driveAuthorized       Boolean   @default(false)
+  driveScopes           String[]  @default([])
+  driveStatus           String    @default("DISCONNECTED") // DISCONNECTED | CONNECTED | EXPIRED | REVOKED | QUOTA_EXHAUSTED
+  encryptedRefreshToken String?   // AES-256-GCM encrypted at rest; never logged or returned
+  accessTokenExpiresAt  DateTime?
+  consentAcceptedAt     DateTime?
+  consentVersion        String?
+  lastVerifiedAt        DateTime?
+  lastError             String?
+  disconnectedAt        DateTime?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  @@index([driveStatus])
+}
+
+model DriveOAuthState {
+  id              String    @id @default(uuid())
+  userId          String?
+  purpose         String    // SIGN_IN | DRIVE_CONNECT
+  stateHash       String    @unique
+  nonceHash       String
+  codeVerifierEnc String    // AES-256-GCM encrypted PKCE S256 verifier
+  redirectUri     String
+  scopes          String[]  @default([])
+  expiresAt       DateTime
+  consumedAt      DateTime?
+  createdAt       DateTime  @default(now())
+
+  @@index([userId, purpose])
+  @@index([expiresAt])
+}
+
+model DriveFileRecord {
+  id                     String                 @id @default(uuid())
+  ownerId                String
+  owner                  User                   @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  conversationId         String?
+  category               String                 // UPLOADED_MEDIA | SAVED_FILE | ENCRYPTED_BACKUP
+  providerMode           String                 @default("GOOGLE_DRIVE") // GOOGLE_DRIVE | LOCAL_FALLBACK
+  driveArea              String                 @default("DRIVE_FILE") // DRIVE_FILE | APP_DATA
+  driveFileId            String                 @unique
+  fileName               String
+  mimeType               String
+  sizeBytes              Int
+  uploadedBytes          Int                    @default(0)
+  isEncrypted            Boolean                @default(true)
+  envelopeVersion        Int                    @default(2)
+  algorithm              String                 @default("MEDIA-AES-256-GCM+ECDH-P256-WRAP")
+  aadEncoding            String?
+  iv                     String?
+  sha256                 String?
+  uploadState            String                 @default("PENDING") // PENDING | RESUMING | COMMITTED | ABORTED | DELETED
+  resumableSessionUriEnc String?
+  storageQuotaCounted    Boolean                @default(false)
+  clientFileId           String?
+  expiresAt              DateTime?
+  deletedAt              DateTime?
+  createdAt              DateTime               @default(now())
+  updatedAt              DateTime               @updatedAt
+
+  keyEnvelopes           DriveFileKeyEnvelope[]
+  permissions            DriveFilePermission[]
+  reservations           StorageQuotaReservation[]
+  backupManifest         ChatBackupManifest?
+
+  @@index([ownerId, uploadState, category])
+  @@index([conversationId])
+  @@index([expiresAt])
+}
+
+model DriveFileKeyEnvelope {
+  id                 String          @id @default(uuid())
+  fileRecordId       String
+  fileRecord         DriveFileRecord @relation(fields: [fileRecordId], references: [id], onDelete: Cascade)
+  senderUserId       String
+  senderDeviceId     String
+  senderPublicKeyJwk String
+  recipientUserId    String
+  recipientDeviceId  String
+  wrappedKey         String
+  wrapIv             String
+  algorithm          String          @default("ECDH-P256+HKDF-SHA256+AES-256-GCM")
+  aadEncoding        String?
+  createdAt          DateTime        @default(now())
+
+  @@unique([fileRecordId, recipientDeviceId])
+  @@index([recipientUserId, recipientDeviceId])
+}
+
+model DriveFilePermission {
+  id                String          @id @default(uuid())
+  fileRecordId      String
+  fileRecord        DriveFileRecord @relation(fields: [fileRecordId], references: [id], onDelete: Cascade)
+  recipientUserId   String
+  googleEmail       String?
+  drivePermissionId String?
+  status            String          @default("GRANTED") // GRANTED | REVOKED | PENDING_RECONNECT
+  grantedAt         DateTime        @default(now())
+  revokedAt         DateTime?
+
+  @@unique([fileRecordId, recipientUserId])
+  @@index([recipientUserId, status])
+}
+
+model StorageQuotaReservation {
+  id            String           @id @default(uuid())
+  userId        String
+  user          User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  fileRecordId  String?
+  fileRecord    DriveFileRecord? @relation(fields: [fileRecordId], references: [id], onDelete: SetNull)
+  category      String           // UPLOADED_MEDIA | SAVED_FILE | ENCRYPTED_BACKUP
+  bytesReserved Int
+  status        String           @default("RESERVED") // RESERVED | COMMITTED | RELEASED | EXPIRED
+  expiresAt     DateTime
+  createdAt     DateTime         @default(now())
+  updatedAt     DateTime         @updatedAt
+
+  @@index([userId, status, expiresAt])
+}
+
+model ChatBackupManifest {
+  id                String           @id @default(uuid())
+  userId            String
+  user              User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  driveFileRecordId String?          @unique
+  driveFileRecord   DriveFileRecord? @relation(fields: [driveFileRecordId], references: [id], onDelete: SetNull)
+  backupVersion     Int
+  schemaVersion     String           @default("v2.4")
+  contentSha256     String
+  idempotencyKey    String
+  sizeBytes         Int
+  conversationCount Int              @default(0)
+  messageCount      Int              @default(0)
+  mediaRefCount     Int              @default(0)
+  algorithm         String           @default("BACKUP-PBKDF2-SHA256+AES-256-GCM")
+  isScheduled       Boolean          @default(false)
+  status            String           @default("COMPLETED") // PENDING | COMPLETED | VERIFIED | CORRUPTED | DELETED
+  verifiedAt        DateTime?
+  restoredAt        DateTime?
+  deletedAt         DateTime?
+  createdAt         DateTime         @default(now())
+
+  @@unique([userId, contentSha256])
+  @@unique([userId, idempotencyKey])
+  @@index([userId, createdAt])
+}
+
+model QuotaAlertEvent {
+  id         String   @id @default(uuid())
+  userId     String
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  level      String   // WARN_80 | WARN_95 | LIMIT_100 | DRIVE_EXHAUSTED
+  usedBytes  Int
+  limitBytes Int
+  message    String
+  createdAt  DateTime @default(now())
+
+  @@index([userId, createdAt])
+}
+
+model PersistentJobQueue {
+  id          String   @id @default(uuid())
+  jobType     String   // CLEANUP_UPLOAD_FRAGMENT | RETRY_PUSH | DRIVE_PERMISSION_REVOKE | SCHEDULED_BACKUP_HINT
+  payloadJson Json     @default("{}")
+  status      String   @default("PENDING") // PENDING | RUNNING | COMPLETED | FAILED
+  attempts    Int      @default(0)
+  maxAttempts Int      @default(5)
+  nextRunAt   DateTime @default(now())
+  lastError   String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([status, nextRunAt])
+}
+
