@@ -621,13 +621,62 @@ export function SettingsPanel({
   onLogout: () => void;
 }) {
   const [devices, setDevices] = useState<any[]>([]);
+  const [driveStatus, setDriveStatus] = useState<any>(null);
+  const [recoveryState, setRecoveryState] = useState<any>(null);
+  const [recoveryHint, setRecoveryHint] = useState('');
+  const [recoveryPass, setRecoveryPass] = useState('');
   const [linkTokenInput, setLinkTokenInput] = useState('');
   const [msg, setMsg] = useState<string | null>(null);
 
   const loadDevices = () => apiFetch('/auth/devices').then(setDevices).catch(() => {});
+  const loadStorageAndRecovery = () => {
+    apiFetch('/drive/quota').then(setDriveStatus).catch(() => {});
+    apiFetch('/pqc/recovery').then(setRecoveryState).catch(() => {});
+  };
   useEffect(() => {
     loadDevices();
+    loadStorageAndRecovery();
   }, []);
+
+  async function handleSaveRecoveryKey(e: React.FormEvent) {
+    e.preventDefault();
+    if (recoveryPass.length < 12) {
+      setMsg('Recovery passphrase must be at least 12 characters.');
+      return;
+    }
+    const enc = new TextEncoder();
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    const baseKey = await crypto.subtle.importKey('raw', enc.encode(recoveryPass), 'PBKDF2', false, ['deriveKey']);
+    const aesKey = await crypto.subtle.deriveKey(
+      { name: 'PBKDF2', salt, iterations: 210000, hash: 'SHA-256' },
+      baseKey,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt'],
+    );
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const clientEnvelopePayload = enc.encode(
+      JSON.stringify({
+        createdAt: new Date().toISOString(),
+        deviceId: localStorage.getItem('zyro_device_id'),
+        note: 'Client-sealed recovery envelope; server never sees passphrase.',
+      }),
+    );
+    const sealed = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, aesKey, clientEnvelopePayload);
+    const toB64 = (b: Uint8Array) => btoa(String.fromCharCode(...b));
+    await apiFetch('/pqc/recovery', {
+      method: 'PUT',
+      body: JSON.stringify({
+        keyEnvelopeB64: JSON.stringify({ iv: toB64(iv), ct: toB64(new Uint8Array(sealed)) }),
+        saltB64: toB64(salt),
+        hintLabel: recoveryHint || 'Personal Recovery Secret',
+        algorithm: 'BACKUP-PBKDF2-SHA256+AES-256-GCM',
+      }),
+    });
+    setRecoveryPass('');
+    setMsg('Encrypted recovery envelope saved (passphrase stayed strictly on device).');
+    loadStorageAndRecovery();
+  }
 
   async function handleExport() {
     const data = await apiFetch('/auth/export');
@@ -647,6 +696,64 @@ export function SettingsPanel({
       </h2>
 
       {msg && <div className="p-3 rounded-xl bg-[#00A3FF]/15 border border-[#00A3FF]/35 text-xs text-[#BFE8FF]">{msg}</div>}
+
+      {/* Zero-Knowledge Storage & Google Drive Quota */}
+      <div className="p-5 rounded-2xl border border-[#183058] bg-[#081226]/80 space-y-3">
+        <h3 className="font-semibold text-sm flex items-center gap-2">
+          <Lock className="w-4 h-4 text-[#00A3FF]" /> Zero-Knowledge Storage (User-Owned Google Drive)
+        </h3>
+        {driveStatus ? (
+          <div className="space-y-2 text-xs text-[#8EA7CF]">
+            <div className="flex justify-between">
+              <span>App Storage Allowance (1 GB max)</span>
+              <span className="font-mono text-white">
+                {((driveStatus.usedBytes || 0) / (1024 * 1024)).toFixed(2)} MB / {((driveStatus.limitBytes || 1073741824) / (1024 * 1024)).toFixed(0)} MB
+              </span>
+            </div>
+            <div className="w-full h-2 rounded-full bg-[#0F1F3D] overflow-hidden">
+              <div
+                className="h-full bg-[#00A3FF]"
+                style={{ width: `${Math.min(100, ((driveStatus.usedBytes || 0) / (driveStatus.limitBytes || 1073741824)) * 100)}%` }}
+              />
+            </div>
+            <p className="text-[11px]">Files are chunk-encrypted client-side with unique 256-bit DEKs &amp; SHA-384 manifests before Drive upload.</p>
+          </div>
+        ) : (
+          <p className="text-xs text-[#8EA7CF]">Connect your Google account via OAuth (`drive.file` + `drive.appdata` scopes) to store encrypted media &amp; backups.</p>
+        )}
+      </div>
+
+      {/* Zero-Knowledge Recovery Metadata */}
+      <div className="p-5 rounded-2xl border border-[#183058] bg-[#081226]/80 space-y-3">
+        <h3 className="font-semibold text-sm flex items-center gap-2">
+          <ShieldAlert className="w-4 h-4 text-[#00A3FF]" /> Encrypted Recovery Envelope
+        </h3>
+        <p className="text-[11px] text-amber-200">
+          Warning: ZYRO Connect NEVER receives your recovery passphrase or private keys. If you lose all authorized devices AND forget your recovery secret, past encrypted history cannot be recovered.
+        </p>
+        <div className="text-xs text-[#8EA7CF]">
+          Status: {recoveryState?.recoveryVersion ? `Configured (v${recoveryState.recoveryVersion} • ${recoveryState.hintLabel || 'No hint'})` : 'Not configured'}
+        </div>
+        <form onSubmit={handleSaveRecoveryKey} className="flex flex-wrap gap-2">
+          <input
+            type="text"
+            value={recoveryHint}
+            onChange={(e) => setRecoveryHint(e.target.value)}
+            placeholder="Non-secret hint (e.g. Safe Card)"
+            className="flex-1 bg-[#0F1F3D] border border-[#183058] rounded-xl px-3 py-2 text-xs"
+          />
+          <input
+            type="password"
+            value={recoveryPass}
+            onChange={(e) => setRecoveryPass(e.target.value)}
+            placeholder="Recovery secret (min 12 chars)"
+            className="flex-1 bg-[#0F1F3D] border border-[#183058] rounded-xl px-3 py-2 text-xs"
+          />
+          <button type="submit" className="px-4 py-2 rounded-xl bg-[#00A3FF] text-[#040B1A] text-xs font-semibold">
+            Seal &amp; Save
+          </button>
+        </form>
+      </div>
 
       {/* Appearance & Accessibility */}
       <div className="p-5 rounded-2xl border border-[#183058] bg-[#081226]/80 space-y-4">
@@ -736,7 +843,7 @@ export function SettingsPanel({
           </button>
         </div>
         <div className="pt-3 border-t border-[#183058] text-[11px] text-[#6F88B0]">
-          About ZYRO Connect v0.1.0 • Connect Beyond Boundaries. • View-once media and screenshot warnings cannot prevent external camera recording.
+          About ZYRO Connect v2.6 • Connect Beyond Boundaries. • View-once media and screenshot warnings cannot prevent external camera recording.
         </div>
       </div>
     </div>

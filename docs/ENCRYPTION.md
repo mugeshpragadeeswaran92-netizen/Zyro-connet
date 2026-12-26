@@ -1,51 +1,50 @@
-# ZYRO Connect v2.5 — Encryption Architecture & Honest Security Status
+# ZYRO Connect v2.6 — Encryption Architecture & Honest Security Status
 
-> **Policy:** Never describe ZYRO Connect as "quantum-proof" or "unbreakable." All v2.5 post-quantum and MLS primitives use vetted MIT-licensed libraries (`@noble/post-quantum@0.8.0`, `@noble/hashes@2.5.1`, `@noble/ciphers@2.5.0`, `ts-mls@2.0.1`) — **implemented and tested, NOT yet independently third-party audited.**
+**Organization:** Zyro Prints Private Limited  
+**Policy:** Never describe ZYRO Connect as "quantum-proof" or "unbreakable." All v2.6 post-quantum and MLS primitives use vetted MIT-licensed libraries (`@noble/post-quantum@0.8.0`, `@noble/hashes@2.5.1`, `@noble/ciphers@2.5.0`, `ts-mls@2.0.1`) — **implemented and integration-tested, NOT yet independently third-party audited.**
 
 ## Honest Cryptographic Status Table
 
 | Capability | Standard / Library | Platform Scope | Status |
 | --- | --- | --- | --- |
-| **Hybrid KEM (`X-Wing`)** | `X25519 + ML-KEM-768` (`@noble/post-quantum@0.8.0`) | Shared (`@zyro/shared`), API, Web/Node | **Implemented & Tested — Not Yet Independently Audited** |
-| **Post-Quantum KEM** | NIST FIPS 203 `ML-KEM-768` (`@noble/post-quantum@0.8.0`) | Shared, API, Web/Node | **Implemented & Tested — Not Yet Independently Audited** |
-| **Post-Quantum Signatures** | NIST FIPS 204 `ML-DSA-65` (`@noble/post-quantum@0.8.0`) | Shared, API, Web/Node | **Implemented & Tested — Not Yet Independently Audited** |
-| **Hybrid KDF + AEAD** | `HKDF-SHA-384` + `AES-256-GCM` with canonical transcript AAD | Shared, API, Web/Node | **Implemented & Tested — Not Yet Independently Audited** |
-| **Chunked Large-File AEAD** | Per-chunk monotonic counter nonce + SHA-384 finalization tag | Shared, API (`DriveManifestIntegrity`) | **Implemented & Tested — Not Yet Independently Audited** |
-| **RFC 9420 MLS PQ Group Engine** | `ts-mls@2.0.1` (`MLS_256_XWING_AES256GCM_SHA256_MLDSA65`) | Node ESM verified (3-party FS/PCS/removal/replay) | **Implemented & Tested (ESM) — Not Yet Independently Audited** |
-| **Key Transparency Log** | SHA-384 append-only hash-chained `KeyTransparencyLog` | PostgreSQL + API (`/api/pqc/transparency/verify`) | **Implemented & Tested — Not Yet Independently Audited** |
-| **Conversation PQ No-Downgrade** | `ConversationSecurityPolicy` (`minSecurityRank = 300`) | API (`messaging.service.ts`) | **Implemented & Tested** |
-| **Legacy v2.x Direct / Group / Media** | `ECDH P-256` + `HKDF-SHA-256` + `AES-256-GCM` | Web, Android (`MainActivity.kt`), iOS (`AppDelegate.swift`) | **Active Legacy Compatibility** *(NO FS/PCS on static ECDH)* |
-| **Mobile Native PQC & MLS** | Shared Rust `openmls` + FIPS 203/204 via UniFFI / native plugins | Android / iOS | **Planned** *(current native bridges run classical P-256)* |
-| **Independent 3rd-Party Crypto Audit** | External cryptographer review | All platforms | **Unsupported / Pending** |
+| **Hybrid KEM (`X-Wing`)** | `X25519 + ML-KEM-768` (`@noble/post-quantum@0.8.0`) | Shared (`@zyro/shared`), API, Web (`ZyroApp` / `pqc-client`), Node | **Implemented & Integrated & Tested — Not Audited** |
+| **Post-Quantum KEM** | NIST FIPS 203 `ML-KEM-768` (`@noble/post-quantum@0.8.0`) | Shared, API, Web, Node | **Implemented & Tested — Not Audited** |
+| **Post-Quantum Signatures & Sender Auth** | NIST FIPS 204 `ML-DSA-65` (`signCanonicalMessageAuth`) | Shared, API (`messaging.service.ts`), Web (`pqc-client.ts`) | **Implemented & Integrated & Tested — Not Audited** |
+| **Hybrid KDF + AEAD** | `HKDF-SHA-384` + `AES-256-GCM` with canonical transcript AAD | Shared, API, Web, Node | **Implemented & Integrated & Tested — Not Audited** |
+| **Web Private Key Sealing** | Non-extractable Web Crypto `AES-256-GCM` master key in IndexedDB (`zyro_connect_pqc_v26`) | Web (`pqc-client.ts`) | **Implemented & Integrated — Not Hardware StrongBox Equivalent** |
+| **RFC 9420 MLS PQ Group Engine** | `ts-mls@2.0.1` (`MLS_256_XWING_AES256GCM_SHA256_MLDSA65`) + `MlsGroupEpochState` | Shared (`mls.ts`), API (`/api/pqc/conversations/:id/mls/*`), Web (`ZyroApp`) | **Implemented & Integrated & Tested — Not Audited** |
+| **Chunked Large-File AEAD + X-Wing DEK Wrap** | Per-chunk monotonic counter nonce + SHA-384 finalization tag + X-Wing DEK wrap | Shared, API (`drive.service.ts`), Web (`pqc-client.ts`) | **Implemented & Integrated & Tested — Not Audited** |
+| **Key Transparency Log & Checkpoints** | SHA-384 serialized hash chain (`pg_advisory_xact_lock`) + ML-DSA-65 `KeyTransparencyCheckpoint` | PostgreSQL + API (`/api/pqc/transparency/verify`, `/checkpoint`) | **Implemented & Tested — Server-Controlled Key Model** |
+| **Immutable Policy Ratchet** | `ConversationSecurityPolicy` (`HYBRID_PQ_REQUIRED` rank 300, `OWNER`/`ADMIN`-gated, row-locked) | API (`pqc.service.ts`, `messaging.service.ts`) + Web/Mobile fail-closed UI | **Implemented & Integrated & Tested** |
+| **DM Per-Message Forward Secrecy (PQ Double Ratchet / PQXDH)** | Audited Signal PQXDH + Double Ratchet library | All platforms | **Not Implemented (v2.6 DM uses X-Wing per-message KEM + ML-DSA-65 auth without symmetric ratchet)** |
+| **Mobile Native PQC & MLS** | Audited native Android/iOS ML-KEM/ML-DSA/MLS plugins | Flutter Android / iOS (`apps/mobile`) | **Blocked (No vetted native mobile PQC libs in offline SDK env) — Fails Closed (`CLASSICAL — NOT ALLOWED`)** |
+| **Legacy v2.x Compatibility** | `ECDH P-256` + `HKDF-SHA-256` + `AES-256-GCM` | Web (legacy convs only), Android, iOS | **Active Legacy Profile (Forbidden when `HYBRID_PQ_REQUIRED`)** |
+| **Independent 3rd-Party Crypto Audit** | External cryptographer review | All platforms | **Not Audited / Pending** |
 
 ## Architecture Diagram
 
 ```mermaid
 flowchart LR
-  subgraph Client["Client Devices (Web / Node / Mobile)"]
+  subgraph WebClient["Web Browser (Next.js + Non-Extractable IDB Seal)"]
     A["X-Wing (X25519 + ML-KEM-768)"] --> K["HKDF-SHA-384"]
-    K --> E["AES-256-GCM + Transcript AAD"]
-    S["ML-DSA-65 Identity + Rotation Sig"] --> R["Device Registration / Rotation"]
+    K --> E["AES-256-GCM + Canonical Msg Auth (ML-DSA-65)"]
     M["ts-mls RFC 9420 TreeKEM (FS + PCS)"] --> E
-    F["Chunked AEAD (Unique Nonce/Chunk + SHA-384 Final Tag)"] --> D["User Google Drive (drive.file / appdata)"]
+    F["Chunked AEAD + X-Wing DEK Wrap + SHA-384 Manifest"] --> D["User Google Drive"]
   end
 
-  subgraph Server["ZYRO Backend (Zero Plaintext / Zero Keys)"]
-    P["/api/pqc/* + Policy Engine (PQ_REQUIRED=300)"]
-    KT["KeyTransparencyLog (SHA-384 Hash Chain)"]
-    DR["/api/drive/* (OAuth PKCE + 1 GiB FOR UPDATE Quota)"]
-    SEC["Admin Security Dashboard (No Plaintext / No Secrets)"]
+  subgraph MobileClient["Mobile (Flutter Android Keystore / iOS Keychain)"]
+    MP["P-256 Native Bridge"] -->|If HYBRID_PQ_REQUIRED| BLOCK["FAIL CLOSED: CLASSICAL — NOT ALLOWED"]
   end
 
-  R --> P
+  subgraph Backend["NestJS + PostgreSQL (Zero Plaintext / Zero Keys)"]
+    P["/api/pqc/* Immutable Policy + MLS Epoch Sync"]
+    MSG["MessagingService (Preserves PQC/MLS Protocol + Verifies ML-DSA-65)"]
+    KT["Serialized KT Log + Signed Checkpoint"]
+    DR["/api/drive/* (appProperties + Size + X-Wing DEK Check)"]
+  end
+
+  E --> MSG
+  M --> P
   P --> KT
-  E --> P
-  D --> DR
-  P --> SEC
+  F --> DR
 ```
-
-## Key Lifecycle & Limitations
-- **No silent key regeneration:** Existing Android, iOS, and v2.5 PQ identities refuse silent overwrite.
-- **No silent key substitution:** Rotating a registered `DevicePqcIdentity` requires a valid `ML-DSA-65` signature from the *previously registered* device key; unauthorized attempts return `403` and log a `CRITICAL` event.
-- **Former group member retention:** Removing a member from MLS/groups cryptographically excludes them from all future epochs and new media keys, but cannot erase previously downloaded plaintext, ciphertext, or keys.
-- **Recovery limitation:** If a user loses *every* authorized device *and* their user-held recovery secret, previously encrypted conversations and backups **cannot** be recovered.

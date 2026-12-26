@@ -247,6 +247,7 @@ model Session {
   ipAddress                String?
   expiresAt                DateTime
   revokedAt                DateTime?
+  csrfTokenHash            String?
   createdAt                DateTime @default(now())
 
   @@index([userId])
@@ -255,14 +256,18 @@ model Session {
 }
 
 model DeviceLinkRequest {
-  id           String   @id @default(uuid())
-  token        String   @unique
-  newDeviceName String
-  newDevicePubKey String
-  approvedByUserId String?
-  status       String   @default("PENDING") // PENDING | APPROVED | EXPIRED
-  expiresAt    DateTime
-  createdAt    DateTime @default(now())
+  id                  String    @id @default(uuid())
+  token               String    @unique
+  newDeviceName       String
+  newDeviceType       String    @default("WEB")
+  newDevicePubKey     String
+  newDevicePqcPubJson String?
+  approvedByUserId    String?
+  status              String    @default("PENDING") // PENDING | APPROVED | CONSUMED | EXPIRED
+  approvedAt          DateTime?
+  consumedAt          DateTime?
+  expiresAt           DateTime
+  createdAt           DateTime  @default(now())
 }
 
 model Contact {
@@ -375,10 +380,13 @@ model Message {
   keyId              String?
   protocol           String       @default("e2ee-ecdh-p256-aes256gcm-v1")
   groupEpoch         Int?         // Sender-key epoch used to encrypt GROUP/COMMUNITY_ANNOUNCEMENT messages
-  ciphertext         String?      // Base64 encrypted payload for private/group chats
-  iv                 String?      // Base64 12-byte GCM IV
-  keyWrapsJson       String?      // JSON map of deviceId -> wrapped key / ephemeral public key metadata
-  plaintextContent   String?      // ONLY populated for public non-E2EE channels
+  ciphertext            String?      // Base64 encrypted payload for private/group chats
+  iv                    String?      // Base64 12-byte GCM IV
+  keyWrapsJson          String?      // JSON map of deviceId -> wrapped key / KEM ciphertext / metadata
+  senderAuthSigB64      String?      // FIPS 204 ML-DSA-65 detached signature authenticating sender device & envelope
+  senderPqcFingerprint  String?      // SHA-384 fingerprint of sender's DevicePqcIdentity
+  policyVersion         Int          @default(1)
+  plaintextContent      String?      // ONLY populated for public non-E2EE channels
 
   replyToMessageId   String?
   forwardedFromId    String?
@@ -958,12 +966,14 @@ model DriveFileKeyEnvelope {
   senderDeviceId     String
   senderPublicKeyJwk String
   recipientUserId    String
-  recipientDeviceId  String
-  wrappedKey         String
-  wrapIv             String
-  algorithm          String          @default("ECDH-P256+HKDF-SHA256+AES-256-GCM")
-  aadEncoding        String?
-  createdAt          DateTime        @default(now())
+  recipientDeviceId    String
+  wrappedKey           String
+  wrapIv               String
+  kemCiphertextB64     String?
+  senderPqcFingerprint String?
+  algorithm            String          @default("ECDH-P256+HKDF-SHA256+AES-256-GCM")
+  aadEncoding          String?
+  createdAt            DateTime        @default(now())
 
   @@unique([fileRecordId, recipientDeviceId])
   @@index([recipientUserId, recipientDeviceId])
@@ -1101,6 +1111,8 @@ model ConversationSecurityPolicy {
   securityProfile    String    @default("HYBRID_PQ_PREFERRED") // CLASSICAL_V2 | HYBRID_PQ_PREFERRED | HYBRID_PQ_REQUIRED
   minSecurityRank    Int       @default(200) // 200 = classical v2 allowed, 300 = PQ required (fail closed)
   mlsCipherSuite     String?   // e.g. MLS_256_XWING_AES256GCM_SHA256_MLDSA65
+  policyVersion      Int       @default(1)
+  lockedAt           DateTime?
   legacyWarningAckAt DateTime?
   updatedByUserId    String?
   createdAt          DateTime  @default(now())
@@ -1108,20 +1120,23 @@ model ConversationSecurityPolicy {
 }
 
 model DriveManifestIntegrity {
-  id                   String    @id @default(uuid())
-  fileRecordId         String    @unique
-  ownerId              String
-  encryptedManifestB64 String
-  chunkCount           Int       @default(1)
-  chunkSizeBytes       Int       @default(1048576)
-  finalTagSha384       String
-  encryptionProfile    String    @default("HYBRID-X25519-MLKEM768+HKDF-SHA384+AES-256-GCM")
-  contentVersion       Int       @default(1)
-  integrityStatus      String    @default("PENDING") // PENDING | VERIFIED | TAMPERED
-  verifiedDriveOwner   Boolean   @default(false)
-  verifiedAt           DateTime?
-  createdAt            DateTime  @default(now())
-  updatedAt            DateTime  @updatedAt
+  id                     String    @id @default(uuid())
+  fileRecordId           String    @unique
+  ownerId                String
+  encryptedManifestB64   String
+  chunkCount             Int       @default(1)
+  chunkSizeBytes         Int       @default(1048576)
+  finalTagSha384         String
+  clientReportedSha384   String?
+  driveVerifiedSizeBytes Int?
+  driveVerifiedAppProps  Json?
+  encryptionProfile      String    @default("HYBRID-X25519-MLKEM768+HKDF-SHA384+AES-256-GCM")
+  contentVersion         Int       @default(1)
+  integrityStatus        String    @default("PENDING") // PENDING | CLIENT_REPORTED | VERIFIED | TAMPERED
+  verifiedDriveOwner     Boolean   @default(false)
+  verifiedAt             DateTime?
+  createdAt              DateTime  @default(now())
+  updatedAt              DateTime  @updatedAt
 
   @@index([ownerId, integrityStatus])
 }
@@ -1142,7 +1157,7 @@ model RecoveryMetadata {
 
 model SecurityMonitorEvent {
   id          String   @id @default(uuid())
-  eventType   String   // KEY_CHANGED | DEVICE_REVOKED | BACKUP_FAILED | STORAGE_INTEGRITY_FAILED | OAUTH_FAILED | DOWNGRADE_REJECTED | SUSPICIOUS_LOGIN | AUTH_FAILED
+  eventType   String   // KEY_CHANGED | DEVICE_REVOKED | BACKUP_FAILED | STORAGE_INTEGRITY_FAILED | OAUTH_FAILED | DOWNGRADE_REJECTED | SUSPICIOUS_LOGIN | AUTH_FAILED | POLICY_UPGRADED | DEVICE_LINK_REPLAY_REJECTED
   severity    String   @default("INFO") // INFO | WARN | HIGH | CRITICAL
   userId      String?
   deviceId    String?
@@ -1152,5 +1167,35 @@ model SecurityMonitorEvent {
   @@index([eventType, createdAt])
   @@index([severity, createdAt])
 }
+
+model KeyTransparencyCheckpoint {
+  id                String   @id @default(uuid())
+  sequenceNo        Int      @unique
+  headEntryHash     String
+  treeSize          Int
+  signerFingerprint String
+  checkpointSigB64  String
+  createdAt         DateTime @default(now())
+
+  @@index([sequenceNo])
+}
+
+model MlsGroupEpochState {
+  id                String   @id @default(uuid())
+  conversationId    String
+  epoch             Int
+  senderUserId      String
+  senderDeviceId    String
+  cipherSuite       String   @default("MLS_256_XWING_AES256GCM_SHA256_MLDSA65")
+  commitB64         String?
+  welcomeB64        String?
+  groupInfoB64      String?
+  senderMlsSigB64   String?
+  createdAt         DateTime @default(now())
+
+  @@unique([conversationId, epoch, senderDeviceId])
+  @@index([conversationId, epoch])
+}
+
 
 

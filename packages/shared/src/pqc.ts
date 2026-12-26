@@ -377,3 +377,172 @@ export function decryptChunkedFile(
   }
   return out;
 }
+
+// --- 7. V2.6 Canonical Sender Authentication & Verified Envelope Signing (ML-DSA-65) ---
+
+export interface CanonicalMessageAuthContext {
+  envelopeVersion: number;
+  protocol: string;
+  algorithm: string;
+  conversationId: string;
+  senderDeviceId: string;
+  recipientContext: string; // e.g. recipient deviceId (DM) or "group:<epoch>"
+  clientMessageId: string;
+  kemOrMlsContext: string; // kemCiphertextB64 or "mls-epoch:<epoch>"
+  ivB64: string;
+  ciphertextB64: string;
+  policyVersion: number;
+}
+
+export function buildCanonicalMessageAuthBytes(ctx: CanonicalMessageAuthContext): Uint8Array {
+  return utf8(
+    JSON.stringify([
+      'zyro-msg-auth-v2.6',
+      ctx.envelopeVersion,
+      ctx.protocol,
+      ctx.algorithm,
+      ctx.conversationId,
+      ctx.senderDeviceId,
+      ctx.recipientContext,
+      ctx.clientMessageId,
+      ctx.kemOrMlsContext,
+      ctx.ivB64,
+      ctx.ciphertextB64,
+      ctx.policyVersion,
+    ]),
+  );
+}
+
+export function signCanonicalMessageAuth(
+  ctx: CanonicalMessageAuthContext,
+  senderMlDsa65SecretKey: Uint8Array,
+): string {
+  const sig = signMlDsa65(buildCanonicalMessageAuthBytes(ctx), senderMlDsa65SecretKey);
+  return bytesToBase64(sig);
+}
+
+export function verifyCanonicalMessageAuth(
+  ctx: CanonicalMessageAuthContext,
+  signatureB64: string,
+  senderMlDsa65PublicKey: Uint8Array,
+): boolean {
+  if (!signatureB64) return false;
+  try {
+    return verifyMlDsa65(
+      base64ToBytes(signatureB64),
+      buildCanonicalMessageAuthBytes(ctx),
+      senderMlDsa65PublicKey,
+    );
+  } catch {
+    return false;
+  }
+}
+
+// --- 8. V2.6 X-Wing Hybrid Media DEK Wrapping / Unwrapping ---
+
+export interface WrappedMediaDekEnvelope {
+  kemCiphertextB64: string;
+  wrappedKeyB64: string;
+  wrapIvB64: string;
+  algorithm: typeof PQC_ALGORITHM_ID;
+  aad: string;
+}
+
+export function wrapMediaDekWithXWing(params: {
+  rawDek: Uint8Array;
+  recipientXWingPublicKey: Uint8Array;
+  fileId: string;
+  conversationId: string;
+  senderDeviceId: string;
+  recipientDeviceId: string;
+}): WrappedMediaDekEnvelope {
+  const ctx: HybridTranscriptContext = {
+    conversationId: params.conversationId,
+    senderDeviceId: params.senderDeviceId,
+    recipientDeviceId: params.recipientDeviceId,
+    profileId: PQC_ALGORITHM_ID,
+    envelopeVersion: 3,
+    clientMessageId: params.fileId,
+  };
+  const { cipherText: kemCt, sharedSecret } = encapsulateXWing(params.recipientXWingPublicKey);
+  const kek = deriveHybridAes256Key(sharedSecret, ctx);
+  const iv = randomBytes(12);
+  const aad = JSON.stringify([
+    'zyro-media-dek-wrap-v2.6',
+    params.fileId,
+    params.conversationId,
+    params.senderDeviceId,
+    params.recipientDeviceId,
+  ]);
+  try {
+    const wrapped = gcm(kek, iv, utf8(aad)).encrypt(params.rawDek);
+    return {
+      kemCiphertextB64: bytesToBase64(kemCt),
+      wrappedKeyB64: bytesToBase64(wrapped),
+      wrapIvB64: bytesToBase64(iv),
+      algorithm: PQC_ALGORITHM_ID,
+      aad,
+    };
+  } finally {
+    kek.fill(0);
+    sharedSecret.fill(0);
+  }
+}
+
+export function unwrapMediaDekWithXWing(params: {
+  envelope: WrappedMediaDekEnvelope;
+  recipientXWingSecretKey: Uint8Array;
+  fileId: string;
+  conversationId: string;
+  senderDeviceId: string;
+  recipientDeviceId: string;
+}): Uint8Array {
+  const expectedAad = JSON.stringify([
+    'zyro-media-dek-wrap-v2.6',
+    params.fileId,
+    params.conversationId,
+    params.senderDeviceId,
+    params.recipientDeviceId,
+  ]);
+  if (params.envelope.aad && params.envelope.aad !== expectedAad) {
+    throw new Error('Media DEK envelope AAD mismatch rejected.');
+  }
+  const ctx: HybridTranscriptContext = {
+    conversationId: params.conversationId,
+    senderDeviceId: params.senderDeviceId,
+    recipientDeviceId: params.recipientDeviceId,
+    profileId: PQC_ALGORITHM_ID,
+    envelopeVersion: 3,
+    clientMessageId: params.fileId,
+  };
+  const sharedSecret = decapsulateXWing(base64ToBytes(params.envelope.kemCiphertextB64), params.recipientXWingSecretKey);
+  const kek = deriveHybridAes256Key(sharedSecret, ctx);
+  try {
+    return gcm(kek, base64ToBytes(params.envelope.wrapIvB64), utf8(expectedAad)).decrypt(
+      base64ToBytes(params.envelope.wrappedKeyB64),
+    );
+  } finally {
+    kek.fill(0);
+    sharedSecret.fill(0);
+  }
+}
+
+// --- 9. Key Transparency Signed Checkpoint Canonical Payload ---
+
+export function buildKtCheckpointPayload(params: {
+  sequenceNo: number;
+  headEntryHash: string;
+  treeSize: number;
+  createdAtIso: string;
+}): Uint8Array {
+  return utf8(
+    JSON.stringify([
+      'zyro-kt-checkpoint-v2.6',
+      params.sequenceNo,
+      params.headEntryHash,
+      params.treeSize,
+      params.createdAtIso,
+    ]),
+  );
+}
+

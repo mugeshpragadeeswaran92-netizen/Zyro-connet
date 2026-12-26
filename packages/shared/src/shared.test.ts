@@ -27,6 +27,16 @@ import {
   decryptHybridEnvelope,
   encryptChunkedFile,
   decryptChunkedFile,
+  signCanonicalMessageAuth,
+  verifyCanonicalMessageAuth,
+  wrapMediaDekWithXWing,
+  unwrapMediaDekWithXWing,
+  generateMlsKeyBundle,
+  createMlsGroupState,
+  addMlsMembersAndCommit,
+  joinMlsGroupFromWelcome,
+  encryptMlsApplicationText,
+  processMlsWireMessage,
 } from './index';
 
 describe('@zyro/shared', () => {
@@ -210,5 +220,83 @@ describe('@zyro/shared', () => {
     assert.throws(() =>
       decryptChunkedFile(enc.chunks, enc.rawDek, enc.baseNonceB64, enc.finalTagSha384, { ...ctx, conversationId: 'conv-2' }),
     );
+  });
+
+  it('verifies v2.6 canonical ML-DSA-65 sender auth, X-Wing DEK wrap, and spoofed protocol-alg rejection', () => {
+    // Reject spoofed protocol/algorithm combination
+    const spoof = validateEnvelopeNoDowngrade({
+      protocol: PQC_PROTOCOL_ID,
+      algorithm: 'ECDH-P256+HKDF-SHA256+AES-256-GCM',
+      envelopeVersion: 3,
+      minSecurityRank: 300,
+    });
+    assert.equal(spoof.allowed, false);
+
+    // Canonical sender auth
+    const dsa = generateMlDsa65KeyPair();
+    const authCtx = {
+      envelopeVersion: 3,
+      protocol: PQC_PROTOCOL_ID,
+      algorithm: PQC_ALGORITHM_ID,
+      conversationId: 'conv-1',
+      senderDeviceId: 'dev-alice',
+      recipientContext: 'dev-bob',
+      clientMessageId: 'cid-1',
+      kemOrMlsContext: 'kem-ct-b64',
+      ivB64: 'iv-b64',
+      ciphertextB64: 'ct-b64',
+      policyVersion: 2,
+    };
+    const sig = signCanonicalMessageAuth(authCtx, dsa.secretKey);
+    assert.equal(verifyCanonicalMessageAuth(authCtx, sig, dsa.publicKey), true);
+    assert.equal(verifyCanonicalMessageAuth({ ...authCtx, conversationId: 'conv-2' }, sig, dsa.publicKey), false);
+
+    // X-Wing DEK wrap & unwrap
+    const bobXwing = generateXWingKeyPair();
+    const dek = new Uint8Array(32).fill(42);
+    const wrapped = wrapMediaDekWithXWing({
+      rawDek: dek,
+      recipientXWingPublicKey: bobXwing.publicKey,
+      fileId: 'file-1',
+      conversationId: 'conv-1',
+      senderDeviceId: 'dev-alice',
+      recipientDeviceId: 'dev-bob',
+    });
+    const unwrapped = unwrapMediaDekWithXWing({
+      envelope: wrapped,
+      recipientXWingSecretKey: bobXwing.secretKey,
+      fileId: 'file-1',
+      conversationId: 'conv-1',
+      senderDeviceId: 'dev-alice',
+      recipientDeviceId: 'dev-bob',
+    });
+    assert.deepEqual(unwrapped, dek);
+    assert.throws(() =>
+      unwrapMediaDekWithXWing({
+        envelope: wrapped,
+        recipientXWingSecretKey: bobXwing.secretKey,
+        fileId: 'file-OTHER',
+        conversationId: 'conv-1',
+        senderDeviceId: 'dev-alice',
+        recipientDeviceId: 'dev-bob',
+      }),
+    );
+  });
+
+  it('roundtrips serialized RFC 9420 MLS X-Wing+ML-DSA-65 group state via @zyro/shared mls wrapper', async () => {
+    const a = await generateMlsKeyBundle('alice-unit');
+    const b = await generateMlsKeyBundle('bob-unit');
+    const grp = await createMlsGroupState('mls-shared-test', a);
+    const add = await addMlsMembersAndCommit(grp.stateJson, [b.publicPackageB64]);
+    assert.equal(add.epoch, 1);
+    const joined = await joinMlsGroupFromWelcome({
+      welcomeB64: add.welcomeB64!,
+      ratchetTreeJson: add.ratchetTreeJson,
+      memberBundle: b,
+    });
+    const enc = await encryptMlsApplicationText(add.newStateJson, 'Hello MLS wrapper');
+    const dec = await processMlsWireMessage(joined.stateJson, enc.wireB64);
+    assert.equal(dec.kind, 'applicationMessage');
+    assert.equal(dec.plaintext, 'Hello MLS wrapper');
   });
 });

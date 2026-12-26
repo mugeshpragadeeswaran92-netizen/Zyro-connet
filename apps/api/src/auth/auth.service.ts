@@ -649,6 +649,8 @@ export class AuthService {
 
     const rawRefresh = crypto.randomBytes(48).toString('hex');
     const refreshTokenHash = sha256(rawRefresh);
+    const csrfToken = crypto.randomBytes(24).toString('hex');
+    const csrfTokenHash = sha256(csrfToken);
     const familyId = crypto.randomUUID();
     const expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
 
@@ -658,6 +660,7 @@ export class AuthService {
         deviceId: device.id,
         familyId,
         refreshTokenHash,
+        csrfTokenHash,
         userAgent: params.userAgent,
         ipAddress: params.ipAddress,
         expiresAt,
@@ -689,6 +692,7 @@ export class AuthService {
     return {
       accessToken,
       refreshToken: rawRefresh,
+      csrfToken,
       deviceId: device.id,
       sessionId: session.id,
       identityKeyFingerprint,
@@ -708,7 +712,10 @@ export class AuthService {
     };
   }
 
-  async refreshTokens(rawRefreshToken: string) {
+  async refreshTokens(rawRefreshToken: string, csrfToken?: string) {
+    if (!rawRefreshToken) {
+      throw new UnauthorizedException('Refresh token is required.');
+    }
     const hash = sha256(rawRefreshToken);
 
     // V2.1 FIX: Refresh-token REPLAY detection!
@@ -717,13 +724,18 @@ export class AuthService {
       where: { previousRefreshTokenHash: hash },
     });
     if (replayed) {
+      const now = new Date();
       await this.prisma.session.updateMany({
         where: replayed.familyId ? { familyId: replayed.familyId } : { deviceId: replayed.deviceId },
-        data: { revokedAt: new Date() },
+        data: { revokedAt: now },
       });
       await this.prisma.device.update({
         where: { id: replayed.deviceId },
-        data: { isRevoked: true, revokedAt: new Date() },
+        data: { isRevoked: true, revokedAt: now },
+      });
+      await this.prisma.devicePqcIdentity.updateMany({
+        where: { deviceId: replayed.deviceId },
+        data: { revokedAt: now },
       });
       await this.audit.log({
         actorId: replayed.userId,
@@ -732,6 +744,17 @@ export class AuthService {
         entityId: replayed.id,
         metadata: { deviceId: replayed.deviceId, familyId: replayed.familyId },
       });
+      await this.prisma.securityMonitorEvent
+        .create({
+          data: {
+            eventType: 'SUSPICIOUS_LOGIN',
+            severity: 'CRITICAL',
+            userId: replayed.userId,
+            deviceId: replayed.deviceId,
+            metadata: { reason: 'REFRESH_TOKEN_REPLAY_DETECTED' },
+          },
+        })
+        .catch(() => {});
       throw new UnauthorizedException('Security alert: refresh token reuse detected. Device session revoked.');
     }
 
@@ -750,17 +773,36 @@ export class AuthService {
       throw new UnauthorizedException('Refresh token invalid, revoked, or expired.');
     }
 
+    if (csrfToken !== undefined) {
+      if (!session.csrfTokenHash || sha256(csrfToken) !== session.csrfTokenHash) {
+        await this.prisma.securityMonitorEvent
+          .create({
+            data: {
+              eventType: 'AUTH_FAILED',
+              severity: 'HIGH',
+              userId: session.userId,
+              deviceId: session.deviceId,
+              metadata: { reason: 'REFRESH_CSRF_MISMATCH' },
+            },
+          })
+          .catch(() => {});
+        throw new UnauthorizedException('CSRF token mismatch on session refresh.');
+      }
+    }
+
     const mfaVerified = session.user.role !== AdminRole.USER ? session.user.mfaEnabled : false;
     if (session.user.role !== AdminRole.USER && !session.user.mfaEnabled) {
       throw new UnauthorizedException('Administrator MFA must be configured to refresh session.');
     }
 
     const newRaw = crypto.randomBytes(48).toString('hex');
+    const newCsrf = crypto.randomBytes(24).toString('hex');
     await this.prisma.session.update({
       where: { id: session.id },
       data: {
         previousRefreshTokenHash: hash,
         refreshTokenHash: sha256(newRaw),
+        csrfTokenHash: sha256(newCsrf),
         expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
       },
     });
@@ -778,7 +820,7 @@ export class AuthService {
       { secret: this.accessSecret, expiresIn: (process.env.JWT_ACCESS_TTL || '15m') as any },
     );
 
-    return { accessToken, refreshToken: newRaw, deviceId: session.deviceId, mfaVerified };
+    return { accessToken, refreshToken: newRaw, csrfToken: newCsrf, deviceId: session.deviceId, mfaVerified };
   }
 
   async listDevices(userId: string) {
@@ -802,13 +844,18 @@ export class AuthService {
     const device = await this.prisma.device.findFirst({ where: { id: deviceId, userId } });
     if (!device) throw new BadRequestException('Device not found.');
 
+    const now = new Date();
     await this.prisma.device.update({
       where: { id: deviceId },
-      data: { isRevoked: true, revokedAt: new Date() },
+      data: { isRevoked: true, revokedAt: now },
+    });
+    await this.prisma.devicePqcIdentity.updateMany({
+      where: { deviceId, userId },
+      data: { revokedAt: now },
     });
     await this.prisma.session.updateMany({
       where: { deviceId, userId },
-      data: { revokedAt: new Date() },
+      data: { revokedAt: now },
     });
 
     // Bump groupEpoch on every group conversation this user belongs to so remaining clients rotate sender keys
@@ -831,14 +878,25 @@ export class AuthService {
       entityType: 'Device',
       entityId: deviceId,
     });
+    await this.prisma.securityMonitorEvent
+      .create({
+        data: {
+          eventType: 'DEVICE_REVOKED',
+          severity: 'INFO',
+          userId,
+          deviceId,
+          metadata: { source: 'USER_DEVICE_MANAGEMENT' },
+        },
+      })
+      .catch(() => {});
     return { revoked: true, deviceId };
   }
 
-  async createDeviceLinkToken(newDeviceName: string, newDevicePubKey: string) {
+  async createDeviceLinkToken(newDeviceName: string, newDevicePubKey: string, newDeviceType = 'WEB', newDevicePqcPubJson?: string) {
     const token = crypto.randomBytes(24).toString('base64url');
     const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
     const req = await this.prisma.deviceLinkRequest.create({
-      data: { token, newDeviceName, newDevicePubKey, expiresAt },
+      data: { token, newDeviceName, newDeviceType, newDevicePubKey, newDevicePqcPubJson: newDevicePqcPubJson ?? null, expiresAt },
     });
     return {
       id: req.id,
@@ -850,14 +908,95 @@ export class AuthService {
 
   async approveDeviceLink(userId: string, token: string) {
     const req = await this.prisma.deviceLinkRequest.findUnique({ where: { token } });
-    if (!req || req.status !== 'PENDING' || new Date() > req.expiresAt) {
+    if (!req) {
       throw new BadRequestException('Device link QR expired or invalid.');
+    }
+    if (req.consumedAt || req.status !== 'PENDING') {
+      await this.prisma.securityMonitorEvent
+        .create({
+          data: {
+            eventType: 'DEVICE_LINK_REPLAY_REJECTED',
+            severity: 'HIGH',
+            userId,
+            metadata: { linkId: req.id, status: req.status, reason: 'NON_PENDING_APPROVAL_ATTEMPT' },
+          },
+        })
+        .catch(() => {});
+      throw new BadRequestException('Device link QR has already been used or invalidated.');
+    }
+    if (new Date() > req.expiresAt) {
+      await this.prisma.deviceLinkRequest.update({ where: { id: req.id }, data: { status: 'EXPIRED' } });
+      throw new BadRequestException('Device link QR expired.');
     }
     await this.prisma.deviceLinkRequest.update({
       where: { id: req.id },
-      data: { status: 'APPROVED', approvedByUserId: userId },
+      data: { status: 'APPROVED', approvedByUserId: userId, approvedAt: new Date() },
+    });
+    await this.audit.log({
+      actorId: userId,
+      action: 'DEVICE_LINK_APPROVED',
+      entityType: 'DeviceLinkRequest',
+      entityId: req.id,
     });
     return { approved: true, newDeviceName: req.newDeviceName };
+  }
+
+  async completeDeviceLink(token: string) {
+    const now = new Date();
+    const existing = await this.prisma.deviceLinkRequest.findUnique({ where: { token } });
+    if (!existing) {
+      throw new BadRequestException('Invalid device link token.');
+    }
+    if (existing.consumedAt || existing.status === 'CONSUMED') {
+      await this.prisma.securityMonitorEvent
+        .create({
+          data: {
+            eventType: 'DEVICE_LINK_REPLAY_REJECTED',
+            severity: 'CRITICAL',
+            userId: existing.approvedByUserId || undefined,
+            metadata: { linkId: existing.id, reason: 'SINGLE_USE_LINK_REPLAY_ATTEMPT' },
+          },
+        })
+        .catch(() => {});
+      throw new UnauthorizedException('Device link token has already been consumed (single-use only).');
+    }
+    if (existing.status !== 'APPROVED' || !existing.approvedByUserId || now > existing.expiresAt) {
+      throw new BadRequestException('Device link token is not approved or has expired.');
+    }
+
+    // Atomic single-use transition APPROVED -> CONSUMED
+    const claim = await this.prisma.deviceLinkRequest.updateMany({
+      where: {
+        id: existing.id,
+        status: 'APPROVED',
+        consumedAt: null,
+        expiresAt: { gt: now },
+      },
+      data: { status: 'CONSUMED', consumedAt: now },
+    });
+    if (claim.count === 0) {
+      throw new UnauthorizedException('Device link token already consumed concurrently.');
+    }
+
+    const user = await this.prisma.user.findUnique({ where: { id: existing.approvedByUserId } });
+    if (!user || user.isSuspended || user.deletedAt) {
+      throw new UnauthorizedException('Approving user account is not active.');
+    }
+
+    await this.audit.log({
+      actorId: user.id,
+      action: 'DEVICE_LINK_CONSUMED',
+      entityType: 'DeviceLinkRequest',
+      entityId: existing.id,
+    });
+
+    return this.createDeviceAndSession({
+      user,
+      deviceName: existing.newDeviceName,
+      deviceType: existing.newDeviceType || 'WEB',
+      identityKeyPub: existing.newDevicePubKey,
+      mfaVerified: false,
+    });
   }
 
   async exportUserData(userId: string) {

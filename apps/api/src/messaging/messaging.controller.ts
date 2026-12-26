@@ -50,6 +50,9 @@ class SendMessageDto {
   @IsOptional() @IsString() ciphertext?: string;
   @IsOptional() @IsString() iv?: string;
   @IsOptional() @IsString() keyWrapsJson?: string;
+  @IsOptional() @IsString() senderAuthSigB64?: string;
+  @IsOptional() @IsString() senderPqcFingerprint?: string;
+  @IsOptional() @IsInt() @Min(1) policyVersion?: number;
   @IsOptional() @IsString() plaintextContent?: string;
   @IsOptional() @IsString() replyToMessageId?: string;
   @IsOptional() @IsString() forwardedFromId?: string;
@@ -59,6 +62,7 @@ class SendMessageDto {
 class EditMessageDto {
   @IsString() ciphertext: string;
   @IsString() iv: string;
+  @IsOptional() @IsString() senderAuthSigB64?: string;
 }
 
 class ReactionDto {

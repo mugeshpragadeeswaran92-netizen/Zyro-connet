@@ -11,7 +11,14 @@ import {
   FORBIDDEN_LEGACY_PROTOCOLS,
   GROUP_E2EE_PROTOCOL,
 } from '../common/config';
-import { validateEnvelopeNoDowngrade } from '@zyro/shared';
+import {
+  base64ToBytes,
+  MLS_PQC_CIPHER_SUITE,
+  PQC_ALGORITHM_ID,
+  PQC_PROTOCOL_ID,
+  validateEnvelopeNoDowngrade,
+  verifyCanonicalMessageAuth,
+} from '@zyro/shared';
 import * as crypto from 'crypto';
 
 const PRIVATE_CONVERSATION_TYPES: ConversationType[] = [
@@ -776,6 +783,9 @@ export class MessagingService {
     ciphertext?: string;
     iv?: string;
     keyWrapsJson?: string;
+    senderAuthSigB64?: string;
+    senderPqcFingerprint?: string;
+    policyVersion?: number;
     plaintextContent?: string;
     replyToMessageId?: string;
     forwardedFromId?: string;
@@ -794,6 +804,14 @@ export class MessagingService {
     }
 
     const isPrivate = this.isPrivateConversation(conv.type);
+    const isEncrypted = isPrivate ? true : (params.isEncrypted ?? false);
+
+    let protocol: string = isPrivate ? DIRECT_E2EE_PROTOCOL : (params.protocol || 'public-channel-plaintext');
+    let algorithm: string = isPrivate ? 'ECDH-P256+HKDF-SHA256+AES-256-GCM' : 'NONE-PUBLIC-CHANNEL';
+    let envelopeVersion: number = params.envelopeVersion ?? 2;
+    let resolvedPolicyVersion = 1;
+    let resolvedSenderFingerprint: string | null = params.senderPqcFingerprint ?? null;
+    let isPqProto = false;
 
     // Enforce encrypted-only rules & crypto-agility no-downgrade check
     if (isPrivate) {
@@ -807,16 +825,19 @@ export class MessagingService {
         where: { conversationId: params.conversationId },
       });
       const minSecurityRank = policy?.minSecurityRank ?? 200;
+      resolvedPolicyVersion = policy?.policyVersion ?? 1;
+
       const effectiveProto =
         params.protocol || (conv.type === ConversationType.DIRECT ? DIRECT_E2EE_PROTOCOL : GROUP_E2EE_PROTOCOL);
-      const isPqProto =
-        effectiveProto === 'zyro-hybrid-xwing-hkdf384-aes256gcm-v2.5' ||
-        effectiveProto === 'MLS_256_XWING_AES256GCM_SHA256_MLDSA65';
+      const isHybridDmProto = effectiveProto === PQC_PROTOCOL_ID;
+      const isMlsProto = effectiveProto === MLS_PQC_CIPHER_SUITE;
+      isPqProto = isHybridDmProto || isMlsProto;
+
       const effectiveAlg =
         params.algorithm ||
-        (effectiveProto === 'zyro-hybrid-xwing-hkdf384-aes256gcm-v2.5'
-          ? 'HYBRID-X25519-MLKEM768+HKDF-SHA384+AES-256-GCM'
-          : effectiveProto === 'MLS_256_XWING_AES256GCM_SHA256_MLDSA65'
+        (isHybridDmProto
+          ? PQC_ALGORITHM_ID
+          : isMlsProto
             ? 'MLS-256-XWING-AES256GCM-MLDSA65'
             : conv.type === ConversationType.DIRECT
               ? 'ECDH-P256+HKDF-SHA256+AES-256-GCM'
@@ -828,9 +849,6 @@ export class MessagingService {
         envelopeVersion: params.envelopeVersion,
         minSecurityRank,
       });
-      if (params.algorithm && !isPqProto && params.algorithm.includes('MLKEM')) {
-        throw new BadRequestException('Algorithm/protocol mismatch: cannot tag a classical envelope as hybrid PQ.');
-      }
       if (!check.allowed) {
         if (minSecurityRank >= 300) {
           await this.prisma.securityMonitorEvent
@@ -857,13 +875,16 @@ export class MessagingService {
       }
 
       if (conv.type === ConversationType.DIRECT) {
-        if (params.protocol && params.protocol !== DIRECT_E2EE_PROTOCOL && !isPqProto) {
-          throw new BadRequestException(`Direct conversations must use "${DIRECT_E2EE_PROTOCOL}" or a v2.5 hybrid PQ protocol.`);
+        if (isMlsProto) {
+          throw new BadRequestException('MLS group protocol cannot be used on 1-to-1 DIRECT conversations.');
+        }
+        if (params.protocol && params.protocol !== DIRECT_E2EE_PROTOCOL && !isHybridDmProto) {
+          throw new BadRequestException(`Direct conversations must use "${DIRECT_E2EE_PROTOCOL}" or "${PQC_PROTOCOL_ID}".`);
         }
       } else {
-        if (params.protocol !== GROUP_E2EE_PROTOCOL && !isPqProto) {
+        if (effectiveProto !== GROUP_E2EE_PROTOCOL && !isPqProto) {
           throw new BadRequestException(
-            `Group conversations must use "${GROUP_E2EE_PROTOCOL}" or "${'MLS_256_XWING_AES256GCM_SHA256_MLDSA65'}".`,
+            `Group conversations must use "${GROUP_E2EE_PROTOCOL}" or "${MLS_PQC_CIPHER_SUITE}".`,
           );
         }
         // V2.1 FIX: STRICT epoch equality required — stale or future epochs rejected!
@@ -871,6 +892,78 @@ export class MessagingService {
           throw new BadRequestException('Group encrypted messages must explicitly specify an integer groupEpoch.');
         }
       }
+
+      // V2.6 FIX: Verify active sender PQC device identity and ML-DSA-65 detached signature
+      if (isPqProto) {
+        if (!params.senderDeviceId) {
+          throw new ForbiddenException('PQC messages require an authenticated senderDeviceId.');
+        }
+        const senderPqc = await this.prisma.devicePqcIdentity.findFirst({
+          where: { deviceId: params.senderDeviceId, userId: params.senderId, revokedAt: null },
+        });
+        if (!senderPqc) {
+          throw new ForbiddenException('Sender device does not hold an active, non-revoked PQC identity.');
+        }
+        if (params.senderPqcFingerprint && params.senderPqcFingerprint !== senderPqc.hybridFingerprint) {
+          throw new ForbiddenException('Sender PQC fingerprint does not match registered device identity.');
+        }
+        resolvedSenderFingerprint = senderPqc.hybridFingerprint;
+
+        if (params.senderAuthSigB64) {
+          let recipientContext = conv.type === ConversationType.DIRECT ? '' : `group:${params.groupEpoch}`;
+          let kemOrMlsContext = isMlsProto ? `mls-epoch:${params.groupEpoch}` : '';
+          if (!isMlsProto && params.keyWrapsJson) {
+            try {
+              const parsed = JSON.parse(params.keyWrapsJson);
+              if (parsed.recipientContext && parsed.kemOrMlsContext) {
+                recipientContext = String(parsed.recipientContext);
+                kemOrMlsContext = String(parsed.kemOrMlsContext);
+              } else {
+                recipientContext = String(parsed.recipientDeviceId || '');
+                kemOrMlsContext = String(parsed.kemCiphertextB64 || '');
+              }
+            } catch {
+              throw new BadRequestException('Malformed keyWrapsJson for PQC sender authentication.');
+            }
+          }
+          const sigValid = verifyCanonicalMessageAuth(
+            {
+              envelopeVersion: params.envelopeVersion ?? 3,
+              protocol: effectiveProto,
+              algorithm: effectiveAlg,
+              conversationId: params.conversationId,
+              senderDeviceId: params.senderDeviceId,
+              recipientContext,
+              clientMessageId: params.clientMessageId,
+              kemOrMlsContext,
+              ivB64: params.iv,
+              ciphertextB64: params.ciphertext,
+              policyVersion: params.policyVersion ?? resolvedPolicyVersion,
+            },
+            params.senderAuthSigB64,
+            base64ToBytes(senderPqc.mlDsa65PublicKeyB64),
+          );
+          if (!sigValid) {
+            await this.prisma.securityMonitorEvent
+              .create({
+                data: {
+                  eventType: 'AUTH_FAILED',
+                  severity: 'CRITICAL',
+                  userId: params.senderId,
+                  deviceId: params.senderDeviceId,
+                  metadata: { conversationId: params.conversationId, reason: 'INVALID_MLDSA65_SENDER_AUTH_SIG' },
+                },
+              })
+              .catch(() => {});
+            throw new ForbiddenException('Invalid ML-DSA-65 sender authentication signature on message envelope.');
+          }
+        }
+      }
+
+      // V2.6 CRITICAL FIX (V26-002): NEVER overwrite validated PQC/MLS protocol & algorithm!
+      protocol = effectiveProto;
+      algorithm = effectiveAlg;
+      envelopeVersion = params.envelopeVersion ?? (isPqProto ? 3 : 2);
     }
 
     // Idempotency check to prevent duplicate messages on reconnect retry
@@ -890,54 +983,57 @@ export class MessagingService {
     });
     if (existing) return existing;
 
-    const isEncrypted = isPrivate ? true : (params.isEncrypted ?? false);
-    const protocol =
-      conv.type === ConversationType.DIRECT
-        ? DIRECT_E2EE_PROTOCOL
-        : isPrivate
-          ? GROUP_E2EE_PROTOCOL
-          : (params.protocol || 'public-channel-plaintext');
-    const algorithm =
-      conv.type === ConversationType.DIRECT
-        ? (params.algorithm || 'ECDH-P256+HKDF-SHA256+AES-256-GCM')
-        : isPrivate
-          ? (params.algorithm || 'SENDER-KEY-P256+HKDF-SHA256+AES-256-GCM')
-          : 'NONE-PUBLIC-CHANNEL';
-
     const message = await this.prisma.$transaction(async (tx) => {
-      let lockedEpoch = conv.groupEpoch;
-      let lockedDisappearing = conv.disappearingSeconds;
-      if (isPrivate && conv.type !== ConversationType.DIRECT) {
-        // V2.2: Lock conversation row so concurrent member removal or epoch rotation cannot race past sendMessage
-        const lockedRows = await tx.$queryRaw<
-          Array<{ id: string; groupEpoch: number; deletedAt: Date | null; adminOnlyMessaging: boolean; disappearingSeconds: number }>
-        >`
-          SELECT id, "groupEpoch", "deletedAt", "adminOnlyMessaging", "disappearingSeconds"
-          FROM "Conversation"
-          WHERE id = ${params.conversationId}
-          FOR UPDATE
-        `;
-        const lockedConv = lockedRows[0];
-        if (!lockedConv || lockedConv.deletedAt) {
-          throw new NotFoundException('This conversation has been deleted.');
-        }
-        const liveMember = await tx.conversationMember.findUnique({
-          where: { conversationId_userId: { conversationId: params.conversationId, userId: params.senderId } },
+      // Lock conversation row so concurrent member removal, epoch rotation, or policy upgrades cannot race past sendMessage
+      const lockedRows = await tx.$queryRaw<
+        Array<{ id: string; groupEpoch: number; deletedAt: Date | null; adminOnlyMessaging: boolean; disappearingSeconds: number }>
+      >`
+        SELECT id, "groupEpoch", "deletedAt", "adminOnlyMessaging", "disappearingSeconds"
+        FROM "Conversation"
+        WHERE id = ${params.conversationId}
+        FOR UPDATE
+      `;
+      const lockedConv = lockedRows[0];
+      if (!lockedConv || lockedConv.deletedAt) {
+        throw new NotFoundException('This conversation has been deleted.');
+      }
+      const liveMember = await tx.conversationMember.findUnique({
+        where: { conversationId_userId: { conversationId: params.conversationId, userId: params.senderId } },
+      });
+      if (!liveMember) {
+        throw new ForbiddenException('You are no longer a member of this conversation.');
+      }
+      if (isPrivate && conv.type !== ConversationType.DIRECT && lockedConv.adminOnlyMessaging && liveMember.role === MemberRole.MEMBER) {
+        throw new ForbiddenException('Only group administrators can send messages in this conversation.');
+      }
+
+      if (isPrivate) {
+        const lockedPolicy = await tx.conversationSecurityPolicy.findUnique({
+          where: { conversationId: params.conversationId },
         });
-        if (!liveMember) {
-          throw new ForbiddenException('You are no longer a member of this conversation.');
+        const lockedMinRank = lockedPolicy?.minSecurityRank ?? 200;
+        resolvedPolicyVersion = lockedPolicy?.policyVersion ?? resolvedPolicyVersion;
+        const lockedCheck = validateEnvelopeNoDowngrade({
+          protocol,
+          algorithm,
+          envelopeVersion,
+          minSecurityRank: lockedMinRank,
+        });
+        if (!lockedCheck.allowed) {
+          throw new BadRequestException(lockedCheck.reason || 'Concurrent policy lock rejected classical envelope.');
         }
-        if (lockedConv.adminOnlyMessaging && liveMember.role === MemberRole.MEMBER) {
-          throw new ForbiddenException('Only group administrators can send messages in this conversation.');
-        }
-        lockedEpoch = lockedConv.groupEpoch;
-        lockedDisappearing = lockedConv.disappearingSeconds;
+      }
+
+      const lockedEpoch = lockedConv.groupEpoch;
+      const lockedDisappearing = lockedConv.disappearingSeconds;
+      if (isPrivate && conv.type !== ConversationType.DIRECT) {
         if (params.groupEpoch !== lockedEpoch) {
           throw new BadRequestException(
             `Group epoch mismatch: message specifies epoch ${params.groupEpoch}, but current active groupEpoch is ${lockedEpoch}. Rotate and re-encrypt.`,
           );
         }
-        if (params.senderDeviceId) {
+        // Classical sender-key groups require GroupKeyEnvelope; MLS PQC groups validate DevicePqcIdentity above
+        if (protocol === GROUP_E2EE_PROTOCOL && params.senderDeviceId) {
           const hasEnvelope = await tx.groupKeyEnvelope.count({
             where: {
               conversationId: params.conversationId,
@@ -964,7 +1060,7 @@ export class MessagingService {
           clientMessageId: params.clientMessageId,
           type: params.type ?? MessageType.TEXT,
           isEncrypted,
-          envelopeVersion: params.envelopeVersion ?? 2,
+          envelopeVersion,
           algorithm,
           keyId: params.keyId ?? null,
           protocol,
@@ -972,6 +1068,9 @@ export class MessagingService {
           ciphertext: isEncrypted ? params.ciphertext : null,
           iv: isEncrypted ? params.iv : null,
           keyWrapsJson: isEncrypted ? params.keyWrapsJson : null,
+          senderAuthSigB64: isEncrypted ? (params.senderAuthSigB64 ?? null) : null,
+          senderPqcFingerprint: isEncrypted ? resolvedSenderFingerprint : null,
+          policyVersion: params.policyVersion ?? resolvedPolicyVersion,
           plaintextContent: isEncrypted ? null : (params.plaintextContent ?? null),
           replyToMessageId: params.replyToMessageId,
           forwardedFromId: params.forwardedFromId,

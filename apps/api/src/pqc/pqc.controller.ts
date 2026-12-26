@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Post, Put, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Param, Post, Put, Query, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { AdminRole } from '@prisma/client';
 import { AuthUserPayload, CurrentUser, JwtAuthGuard, Roles, RolesGuard } from '../common/auth.guards';
@@ -43,6 +43,11 @@ export class PqcController {
     return this.pqc.verifyTransparencyChain();
   }
 
+  @Get('transparency/checkpoint')
+  getCheckpoint() {
+    return this.pqc.getLatestCheckpoint();
+  }
+
   @Put('conversations/:conversationId/policy')
   setPolicy(
     @CurrentUser() user: AuthUserPayload,
@@ -64,6 +69,41 @@ export class PqcController {
   @Get('conversations/:conversationId/policy')
   getPolicy(@CurrentUser() user: AuthUserPayload, @Param('conversationId') conversationId: string) {
     return this.pqc.getConversationPolicy(conversationId, user.sub);
+  }
+
+  @Post('conversations/:conversationId/mls/epoch')
+  commitMlsEpoch(
+    @CurrentUser() user: AuthUserPayload,
+    @Param('conversationId') conversationId: string,
+    @Body()
+    body: {
+      epoch: number;
+      cipherSuite?: string;
+      commitB64?: string;
+      welcomeB64?: string;
+      groupInfoB64?: string;
+      senderMlsSigB64?: string;
+    },
+  ) {
+    return this.pqc.commitMlsEpoch({
+      conversationId,
+      userId: user.sub,
+      deviceId: user.deviceId,
+      ...body,
+    });
+  }
+
+  @Get('conversations/:conversationId/mls/epochs')
+  getMlsEpochs(
+    @CurrentUser() user: AuthUserPayload,
+    @Param('conversationId') conversationId: string,
+    @Query('sinceEpoch') sinceEpoch?: string,
+  ) {
+    return this.pqc.getMlsEpochStates(
+      conversationId,
+      userIdOrUndefined(user.sub),
+      sinceEpoch !== undefined ? Number(sinceEpoch) : undefined,
+    );
   }
 
   @Post('drive/:fileRecordId/manifest')
@@ -112,4 +152,8 @@ export class PqcController {
   getAdminDashboard() {
     return this.pqc.getAdminSecurityDashboard();
   }
+}
+
+function userIdOrUndefined(id: string): string {
+  return id;
 }

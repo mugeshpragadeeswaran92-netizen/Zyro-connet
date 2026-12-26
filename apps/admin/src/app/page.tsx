@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useEffect, useState, useCallback } from 'react';
-import { Shield, Users, Flag, Activity, Building2, FileText, Lock, LogOut, RefreshCw, KeyRound } from 'lucide-react';
+import { Shield, ShieldAlert, Users, Flag, Activity, Building2, FileText, Lock, LogOut, RefreshCw, KeyRound } from 'lucide-react';
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000';
 
@@ -16,9 +16,10 @@ export default function AdminPortalPage() {
   const [mfaSetupData, setMfaSetupData] = useState<{ secret: string; otpauthUri: string } | null>(null);
   const [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [tab, setTab] = useState<'overview' | 'users' | 'reports' | 'businesses' | 'flags' | 'audit'>('overview');
+  const [tab, setTab] = useState<'overview' | 'security' | 'users' | 'reports' | 'businesses' | 'flags' | 'audit'>('overview');
 
   const [metrics, setMetrics] = useState<any>(null);
+  const [secDash, setSecDash] = useState<any>(null);
   const [users, setUsers] = useState<any[]>([]);
   const [reports, setReports] = useState<any[]>([]);
   const [businesses, setBusinesses] = useState<any[]>([]);
@@ -35,6 +36,10 @@ export default function AdminPortalPage() {
           ...(init.headers as any),
         },
       });
+      if (res.status === 401) {
+        sessionStorage.removeItem('zyro_admin_token');
+        setToken(null);
+      }
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
         throw new Error(body.message || `HTTP ${res.status}`);
@@ -47,8 +52,9 @@ export default function AdminPortalPage() {
   const loadAll = useCallback(async () => {
     if (!token) return;
     try {
-      const [m, u, r, b, f, a] = await Promise.all([
+      const [m, sec, u, r, b, f, a] = await Promise.all([
         adminFetch('/admin/metrics'),
+        adminFetch('/pqc/admin/security-dashboard').catch(() => null),
         adminFetch('/admin/users'),
         adminFetch('/admin/reports'),
         adminFetch('/admin/businesses'),
@@ -56,6 +62,7 @@ export default function AdminPortalPage() {
         adminFetch('/admin/audit-logs'),
       ]);
       setMetrics(m);
+      setSecDash(sec);
       setUsers(u);
       setReports(r);
       setBusinesses(b);
@@ -250,6 +257,7 @@ export default function AdminPortalPage() {
 
   const tabs = [
     { id: 'overview', label: 'Metrics', icon: Activity },
+    { id: 'security', label: 'Security Monitor', icon: ShieldAlert },
     { id: 'users', label: 'Accounts', icon: Users },
     { id: 'reports', label: 'Reports', icon: Flag },
     { id: 'businesses', label: 'Businesses', icon: Building2 },
@@ -347,6 +355,63 @@ export default function AdminPortalPage() {
           </>
         )}
 
+        {tab === 'security' && (
+          <div className="space-y-4">
+            <div className="p-4 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 text-xs text-emerald-200 flex items-center gap-2">
+              <Lock className="w-4 h-4 shrink-0" />
+              <span>{secDash?.privacyGuarantee || 'Administrators NEVER have access to private message plaintext, private encryption keys, recovery secrets, or file contents.'}</span>
+            </div>
+            {secDash ? (
+              <>
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                  {[
+                    ['Active Devices', secDash.activeDevices],
+                    ['PQC Devices', secDash.pqcRegisteredDevices],
+                    ['Revoked Devices', secDash.revokedDevices],
+                    ['Failed Auth Attempts', secDash.failedAuthAttempts],
+                    ['Downgrade Rejections (50)', secDash.eventCountsLast50?.downgradeRejections ?? 0],
+                    ['Key Changes (50)', secDash.eventCountsLast50?.keyChanges ?? 0],
+                    ['Integrity Failures (50)', secDash.eventCountsLast50?.storageIntegrityFailures ?? 0],
+                    ['Corrupted Backups', secDash.corruptedBackups],
+                  ].map(([lbl, val]) => (
+                    <div key={String(lbl)} className="p-4 rounded-2xl bg-[#081226] border border-[#183058]">
+                      <div className="text-[11px] text-[#8EA7CF]">{lbl}</div>
+                      <div className="text-2xl font-bold text-white mt-1">{val}</div>
+                    </div>
+                  ))}
+                </div>
+                <div className="p-4 rounded-2xl bg-[#081226] border border-[#183058] text-xs space-y-1">
+                  <div className="font-semibold text-[#00D4FF]">Key Transparency &amp; Checkpoint Status</div>
+                  <div className="font-mono text-[11px] text-[#8EA7CF] break-all">
+                    KT Head: #{secDash.keyTransparencyHead?.sequenceNo ?? 0} • {secDash.keyTransparencyHead?.entryHash || 'none'}
+                  </div>
+                  <div className="font-mono text-[11px] text-[#8EA7CF]">
+                    Signed Checkpoint Seq: #{secDash.latestCheckpoint?.sequenceNo ?? 0} (Tree Size: {secDash.latestCheckpoint?.treeSize ?? 0})
+                  </div>
+                </div>
+                <div className="space-y-2">
+                  <div className="text-xs font-semibold text-[#8EA7CF]">Recent Security Events</div>
+                  {(secDash.recentEvents || []).map((ev: any) => (
+                    <div key={ev.id} className="p-3 rounded-xl bg-[#081226] border border-[#183058] text-xs flex justify-between gap-2">
+                      <div>
+                        <span className={`font-semibold ${ev.severity === 'CRITICAL' ? 'text-red-300' : ev.severity === 'HIGH' ? 'text-amber-300' : 'text-[#00D4FF]'}`}>
+                          [{ev.severity}] {ev.eventType}
+                        </span>
+                        <div className="text-[10px] font-mono text-[#6F88B0] mt-0.5">{JSON.stringify(ev.metadata)}</div>
+                      </div>
+                      <div className="text-[10px] text-[#8EA7CF] shrink-0">{new Date(ev.createdAt).toLocaleString()}</div>
+                    </div>
+                  ))}
+                </div>
+              </>
+            ) : (
+              <div className="p-6 rounded-2xl bg-[#081226] border border-[#183058] text-xs text-[#8EA7CF]">
+                Security dashboard requires SUPER_ADMIN or SECURITY_ADMIN role.
+              </div>
+            )}
+          </div>
+        )}
+
         {tab === 'users' && (
           <div className="rounded-2xl bg-[#081226] border border-[#183058] overflow-x-auto">
             <table className="w-full text-xs text-left">
@@ -373,7 +438,10 @@ export default function AdminPortalPage() {
                     <td className="p-3">
                       {u.role === 'USER' && (
                         <button
-                          onClick={() => adminFetch(`/admin/users/${u.id}/suspend`, { method: 'PATCH', body: JSON.stringify({ isSuspended: !u.isSuspended }) }).then(loadAll)}
+                          onClick={() => {
+                            if (!confirm(`${u.isSuspended ? 'Restore' : 'Suspend'} account @${u.username}?`)) return;
+                            adminFetch(`/admin/users/${u.id}/suspend`, { method: 'PATCH', body: JSON.stringify({ isSuspended: !u.isSuspended }) }).then(loadAll);
+                          }}
                           className="px-2.5 py-1 rounded-lg bg-[#0F1F3D] border border-[#183058] hover:border-[#00A3FF]"
                         >
                           {u.isSuspended ? 'Restore' : 'Suspend'}

@@ -213,6 +213,17 @@ class ZyroApiClient {
     return jsonDecode(res.body) as List<dynamic>;
   }
 
+  Future<Map<String, dynamic>> getConversationPolicy(String conversationId) async {
+    final res = await http.get(
+      Uri.parse('$baseUrl/api/pqc/conversations/$conversationId/policy'),
+      headers: _headers,
+    );
+    if (res.statusCode >= 400) {
+      return {'securityProfile': 'HYBRID_PQ_PREFERRED', 'minSecurityRank': 200};
+    }
+    return jsonDecode(res.body) as Map<String, dynamic>;
+  }
+
   Future<Map<String, dynamic>> createGroup(String title, List<String> memberIds) async {
     final res = await http.post(
       Uri.parse('$baseUrl/api/conversations/group'),

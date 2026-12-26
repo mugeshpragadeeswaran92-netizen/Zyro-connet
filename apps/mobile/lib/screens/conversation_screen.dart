@@ -44,6 +44,7 @@ class _ConversationScreenState extends State<ConversationScreen> {
   bool _sending = false;
   bool _showSearch = false;
   bool _peerKeyChanged = false;
+  String? _pqcBlockedReason;
   String? _error;
   String _cryptoBackend = 'Checking native crypto...';
 
@@ -126,10 +127,12 @@ class _ConversationScreenState extends State<ConversationScreen> {
       _error = null;
     });
     try {
+      final policy = await widget.api.getConversationPolicy(_convId);
+      final blockReason = ZyroNativeCrypto.evaluatePolicyCompatibility(policy);
       final rawMsgs = await widget.api.getMessages(_convId);
       final msgs = rawMsgs.cast<Map<String, dynamic>>();
 
-      if (_isGroup) {
+      if (_isGroup && blockReason == null) {
         try {
           final envelopes = await widget.api.getGroupKeys(_convId, _groupEpoch);
           for (final env in envelopes) {
@@ -166,6 +169,15 @@ class _ConversationScreenState extends State<ConversationScreen> {
           continue;
         }
         final proto = (m['protocol'] ?? '').toString();
+        if (proto == 'zyro-hybrid-xwing-hkdf384-aes256gcm-v2.5' ||
+            proto == 'MLS_256_XWING_AES256GCM_SHA256_MLDSA65') {
+          decrypted[id] = '[CLASSICAL — NOT ALLOWED: Encrypted with $proto; native mobile PQC/MLS bindings unavailable on this device]';
+          continue;
+        }
+        if (blockReason != null) {
+          decrypted[id] = '[CLASSICAL — NOT ALLOWED under HYBRID_PQ_REQUIRED security policy]';
+          continue;
+        }
         final ct = (m['ciphertext'] ?? '').toString();
         final iv = (m['iv'] ?? '').toString();
         try {
@@ -215,6 +227,7 @@ class _ConversationScreenState extends State<ConversationScreen> {
 
       if (mounted) {
         setState(() {
+          _pqcBlockedReason = blockReason;
           _messages = msgs;
           _decryptedText = decrypted;
           _outboxForConv = convOutbox;
@@ -235,6 +248,10 @@ class _ConversationScreenState extends State<ConversationScreen> {
   }
 
   Future<void> _sendMessage() async {
+    if (_pqcBlockedReason != null) {
+      if (mounted) setState(() => _error = _pqcBlockedReason);
+      return;
+    }
     final text = _composer.text.trim();
     if (text.isEmpty || _sending) return;
 
@@ -531,6 +548,16 @@ class _ConversationScreenState extends State<ConversationScreen> {
                 ),
               ),
             ),
+          if (_pqcBlockedReason != null)
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              color: const Color(0xFF7F1D1D),
+              child: Text(
+                _pqcBlockedReason!,
+                style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: Colors.white),
+              ),
+            ),
           if (_error != null)
             Container(
               width: double.infinity,
@@ -655,19 +682,22 @@ class _ConversationScreenState extends State<ConversationScreen> {
                 children: [
                   Expanded(
                     child: TextField(
+                      enabled: _pqcBlockedReason == null,
                       controller: _composer,
                       minLines: 1,
                       maxLines: 4,
-                      decoration: const InputDecoration(
-                        hintText: 'Write an encrypted message...',
-                        border: OutlineInputBorder(),
+                      decoration: InputDecoration(
+                        hintText: _pqcBlockedReason != null
+                            ? 'CLASSICAL — NOT ALLOWED (PQC required)'
+                            : 'Write an encrypted message...',
+                        border: const OutlineInputBorder(),
                         isDense: true,
                       ),
                     ),
                   ),
                   const SizedBox(width: 8),
                   IconButton.filled(
-                    onPressed: _sending ? null : _sendMessage,
+                    onPressed: (_sending || _pqcBlockedReason != null) ? null : _sendMessage,
                     icon: _sending
                         ? const SizedBox(
                             width: 18,

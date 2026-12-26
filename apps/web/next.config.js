@@ -19,6 +19,10 @@ const csp = [
 const nextConfig = {
   transpilePackages: ['@zyro/shared'],
   images: { unoptimized: true },
+  webpack(config, { webpack }) {
+    config.plugins.push(new webpack.IgnorePlugin({ resourceRegExp: /^node:crypto$/ }));
+    return config;
+  },
   async headers() {
     return [
       {

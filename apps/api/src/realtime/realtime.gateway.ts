@@ -320,6 +320,9 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
       algorithm?: string;
       keyId?: string;
       groupEpoch?: number;
+      senderAuthSigB64?: string;
+      senderPqcFingerprint?: string;
+      policyVersion?: number;
       type?: any;
       replyToMessageId?: string;
       isViewOnce?: boolean;
@@ -349,6 +352,9 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
         ciphertext: body.ciphertext,
         iv: body.iv,
         keyWrapsJson: body.keyWrapsJson,
+        senderAuthSigB64: body.senderAuthSigB64,
+        senderPqcFingerprint: body.senderPqcFingerprint,
+        policyVersion: body.policyVersion,
         plaintextContent: body.plaintextContent,
         replyToMessageId: body.replyToMessageId,
         isViewOnce: body.isViewOnce,

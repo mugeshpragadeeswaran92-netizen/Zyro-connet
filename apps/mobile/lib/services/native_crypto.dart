@@ -52,14 +52,31 @@ class RecipientDevice {
 /// - Android: JCA EC P-256 ECDH/ECDSA + HKDF-SHA-256 + AES-256-GCM (AndroidKeyStore-wrapped)
 /// - iOS: Apple CryptoKit P-256 ECDH/ECDSA + HKDF-SHA-256 + AES-256-GCM (Keychain-backed)
 ///
-/// Honest note: Matches Web Crypto `e2ee-ecdh-p256-aes256gcm-v1`, `e2ee-sender-key-v1`,
-/// and `MEDIA-AES-256-GCM+ECDH-P256-WRAP` wire formats. Does NOT provide Double Ratchet
-/// forward secrecy or post-compromise recovery.
+/// Honest note (v2.6):
+/// - Matches Web Crypto `e2ee-ecdh-p256-aes256gcm-v1` and `e2ee-sender-key-v1` wire formats.
+/// - Native FIPS 203 ML-KEM-768 / FIPS 204 ML-DSA-65 / RFC 9420 MLS bindings are NOT integrated
+///   in this mobile bridge; custom native cryptography is forbidden.
+/// - Any conversation with `minSecurityRank >= 300` (`HYBRID_PQ_REQUIRED`) MUST fail closed
+///   with `"CLASSICAL — NOT ALLOWED"` and never fall back silently to P-256.
 class ZyroNativeCrypto {
+  static const bool supportsHybridPqc = false;
+  static const int maxSupportedSecurityRank = 200;
+
   static const MethodChannel _channel = MethodChannel('com.zyro.connect/native_crypto');
   final ZyroSecureKeyStore _store;
 
   ZyroNativeCrypto(this._store);
+
+  /// Fails closed when a conversation requires HYBRID_PQ_REQUIRED (rank >= 300).
+  static String? evaluatePolicyCompatibility(Map<String, dynamic>? policy) {
+    if (policy == null) return null;
+    final rank = (policy['minSecurityRank'] as num?)?.toInt() ?? 200;
+    final profile = (policy['securityProfile'] ?? 'HYBRID_PQ_PREFERRED').toString();
+    if (!supportsHybridPqc && (rank >= 300 || profile == 'HYBRID_PQ_REQUIRED')) {
+      return 'CLASSICAL — NOT ALLOWED: Conversation enforces $profile (rank $rank), which requires ML-KEM-768 + ML-DSA-65 / MLS not yet available on this mobile device.';
+    }
+    return null;
+  }
 
   static bool isValidPublicP256Jwk(String? jwkString) {
     if (jwkString == null || jwkString.isEmpty) return false;

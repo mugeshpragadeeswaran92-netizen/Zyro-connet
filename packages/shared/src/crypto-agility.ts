@@ -143,6 +143,13 @@ export function validateEnvelopeNoDowngrade(params: {
     return { allowed: false, reason: `Envelope version ${params.envelopeVersion} is below minimum allowed version 2.` };
   }
 
+  const allProfiles = Object.values(CRYPTO_PROFILE_REGISTRY);
+  const protoProfile = allProfiles.find((p) => p.protocolName === params.protocol);
+
+  if (minRank >= 300 && !protoProfile) {
+    return { allowed: false, reason: `Unknown or unapproved PQC protocol identifier: ${params.protocol}` };
+  }
+
   if (params.algorithm) {
     const profile = CRYPTO_PROFILE_REGISTRY[params.algorithm as CryptoAlgorithmId];
     if (!profile) {
@@ -154,9 +161,17 @@ export function validateEnvelopeNoDowngrade(params: {
         reason: `Algorithm ${params.algorithm} is reserved for V3 PQC and is not yet active in this build.`,
       };
     }
+    if (profile.protocolName !== params.protocol) {
+      return {
+        allowed: false,
+        reason: `Spoofed protocol/algorithm mismatch: protocol "${params.protocol}" does not match algorithm "${params.algorithm}" (expected "${profile.protocolName}").`,
+      };
+    }
     if (profile.securityRank < minRank) {
       return { allowed: false, reason: `Algorithm downgrade rejected (${params.algorithm} rank ${profile.securityRank} < ${minRank}).` };
     }
+  } else if (protoProfile && protoProfile.securityRank < minRank) {
+    return { allowed: false, reason: `Protocol downgrade rejected (${params.protocol} rank ${protoProfile.securityRank} < ${minRank}).` };
   }
 
   return { allowed: true };

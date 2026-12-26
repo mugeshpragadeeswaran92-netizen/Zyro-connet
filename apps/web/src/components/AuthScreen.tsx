@@ -5,6 +5,7 @@ import { ShieldCheck, Smartphone, QrCode, ArrowRight, Lock, Sparkles } from 'luc
 import { COUNTRY_CODES, APP_NAME, APP_TAGLINE } from '@zyro/shared';
 import { apiFetch, saveAuthSession } from '@/lib/api';
 import { getOrCreateIdentityKeyPair } from '@/lib/e2ee';
+import { ensureAndRegisterWebPqcIdentity } from '@/lib/pqc-client';
 
 interface AuthScreenProps {
   onAuthenticated: (user: any) => void;
@@ -69,6 +70,7 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
         }),
       });
       saveAuthSession(res);
+      await ensureAndRegisterWebPqcIdentity(res.deviceId);
       onAuthenticated(res.user);
     } catch (err: any) {
       setError(err.message);
@@ -86,10 +88,30 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
         method: 'POST',
         body: JSON.stringify({
           newDeviceName: deviceName,
+          newDeviceType: 'WEB',
           newDevicePubKey: keyPair.publicJwkString,
         }),
       });
       setQrToken({ token: res.token, expiresAt: res.expiresAt });
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function handleCompleteQrLink() {
+    if (!qrToken) return;
+    setError(null);
+    setLoading(true);
+    try {
+      const res = await apiFetch('/auth/device-link/complete', {
+        method: 'POST',
+        body: JSON.stringify({ token: qrToken.token }),
+      });
+      saveAuthSession(res);
+      await ensureAndRegisterWebPqcIdentity(res.deviceId);
+      onAuthenticated(res.user);
     } catch (err: any) {
       setError(err.message);
     } finally {
@@ -316,9 +338,19 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
                 Open <span className="text-white font-medium">Settings → Linked Devices</span> on an authorized phone and paste token:
               </div>
               {qrToken && (
-                <code className="block p-2.5 rounded-lg bg-[#040B1A] border border-[#183058] text-[11px] font-mono text-[#00D4FF] break-all select-all">
-                  {qrToken.token}
-                </code>
+                <div className="space-y-2">
+                  <code className="block p-2.5 rounded-lg bg-[#040B1A] border border-[#183058] text-[11px] font-mono text-[#00D4FF] break-all select-all">
+                    {qrToken.token}
+                  </code>
+                  <button
+                    type="button"
+                    disabled={loading}
+                    onClick={handleCompleteQrLink}
+                    className="w-full py-2.5 rounded-xl bg-gradient-to-r from-[#0077CC] to-[#00A3FF] text-white font-semibold text-xs hover:brightness-110 transition disabled:opacity-60"
+                  >
+                    {loading ? 'Linking & Registering PQC Keys...' : 'Complete Link & Sign In'}
+                  </button>
+                </div>
               )}
               <button
                 type="button"

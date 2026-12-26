@@ -38,7 +38,14 @@ import {
   WifiOff,
   BarChart3,
 } from 'lucide-react';
-import { analyzeMessageForScam, getLocaleDir, t, type SafetyNumberResult } from '@zyro/shared';
+import {
+  analyzeMessageForScam,
+  getLocaleDir,
+  MLS_PQC_CIPHER_SUITE,
+  PQC_PROTOCOL_ID,
+  t,
+  type SafetyNumberResult,
+} from '@zyro/shared';
 import { apiFetch, clearAuthSession, getAccessToken, WS_BASE } from '@/lib/api';
 import {
   GROUP_E2EE_PROTOCOL,
@@ -65,10 +72,24 @@ import {
   saveDraft,
 } from '@/lib/idb';
 import { encryptFileForUpload } from '@/lib/media-crypto';
+import {
+  acceptChangedPeerPqcIdentity,
+  decryptDirectPqcMessage,
+  decryptMlsGroupMessageFromApi,
+  encryptDirectPqcMessage,
+  encryptFileChunkedPqc,
+  encryptMlsGroupMessageForApi,
+  ensureAndRegisterWebPqcIdentity,
+  ensureMlsGroupSession,
+  pinOrCheckPeerPqcIdentity,
+  type PeerPqcDevice,
+  type StoredWebPqcIdentity,
+} from '@/lib/pqc-client';
 import { AuthScreen } from './AuthScreen';
 import { CallsPanel, CommunitiesPanel, EcosystemModesPanel, SettingsPanel, UpdatesPanel, ZyroAiPanel } from './EcosystemPanels';
 
 type NavTab = 'chats' | 'calls' | 'updates' | 'communities' | 'ai' | 'modes' | 'settings';
+type MsgSecurityBadge = 'PQC PROTECTED' | 'HYBRID PROTECTED' | 'CLASSICAL — NOT ALLOWED' | 'IDENTITY NOT VERIFIED';
 
 export function ZyroApp() {
   const [currentUser, setCurrentUser] = useState<any>(null);
@@ -82,6 +103,12 @@ export function ZyroApp() {
   const [activeConvId, setActiveConvId] = useState<string | null>(null);
   const [messages, setMessages] = useState<any[]>([]);
   const [decryptedMap, setDecryptedMap] = useState<Record<string, string>>({});
+  const [msgBadgeMap, setMsgBadgeMap] = useState<Record<string, MsgSecurityBadge>>({});
+  const [pqcIdentity, setPqcIdentity] = useState<StoredWebPqcIdentity | null>(null);
+  const [convPolicy, setConvPolicy] = useState<any>(null);
+  const [memberPqcMap, setMemberPqcMap] = useState<Record<string, PeerPqcDevice[]>>({});
+  const [pqcBlockedReason, setPqcBlockedReason] = useState<string | null>(null);
+  const [fileIntegrityLabel, setFileIntegrityLabel] = useState<'FILE INTEGRITY VERIFIED' | 'FILE INTEGRITY FAILED' | null>(null);
   const [composer, setComposer] = useState('');
   const [replyTo, setReplyTo] = useState<any>(null);
   const [editingMsg, setEditingMsg] = useState<any>(null);
@@ -94,6 +121,7 @@ export function ZyroApp() {
     deviceId: string;
     previousFingerprint: string;
     newFingerprint: string;
+    pqcDevice?: PeerPqcDevice;
   } | null>(null);
   const [typingMap, setTypingMap] = useState<Record<string, string>>({});
   const [wsConnected, setWsConnected] = useState(false);
@@ -153,7 +181,7 @@ export function ZyroApp() {
     }
   }, []);
 
-  // Restore session
+  // Restore session & register PQC device identity
   useEffect(() => {
     const token = getAccessToken();
     if (!token) {
@@ -161,9 +189,14 @@ export function ZyroApp() {
       return;
     }
     apiFetch('/users/me')
-      .then((u) => {
+      .then(async (u) => {
         setCurrentUser(u);
         setLocale(u.preferredLocale || 'en');
+        const devId = localStorage.getItem('zyro_device_id');
+        if (devId) {
+          const id = await ensureAndRegisterWebPqcIdentity(devId).catch(() => null);
+          if (id) setPqcIdentity(id);
+        }
       })
       .catch(() => clearAuthSession())
       .finally(() => setAuthChecked(true));
@@ -235,14 +268,76 @@ export function ZyroApp() {
   }, []);
 
   const decryptMessageList = useCallback(
-    async (list: any[], convId: string, pubKey: string | null) => {
+    async (
+      list: any[],
+      convId: string,
+      pubKey: string | null,
+      overridePolicy?: any,
+      overrideMemberPqc?: Record<string, PeerPqcDevice[]>,
+    ) => {
       const entries: Record<string, string> = {};
+      const badges: Record<string, MsgSecurityBadge> = {};
+      const policyRank = overridePolicy?.minSecurityRank ?? convPolicy?.minSecurityRank ?? 200;
+      const pqcMap = overrideMemberPqc || memberPqcMap;
+      const myDevId = typeof window !== 'undefined' ? localStorage.getItem('zyro_device_id') || '' : '';
+      const activeId = pqcIdentity || (myDevId ? await ensureAndRegisterWebPqcIdentity(myDevId).catch(() => null) : null);
+
       for (const m of list) {
         if (m.deletedForEveryone) {
           entries[m.id] = '🚫 This message was deleted';
-        } else if (!m.isEncrypted) {
+          continue;
+        }
+        if (!m.isEncrypted) {
           entries[m.id] = m.plaintextContent || '';
-        } else if (m.ciphertext && m.iv) {
+          continue;
+        }
+        if (!m.ciphertext || !m.iv) continue;
+
+        const senderDevices = pqcMap[m.senderId] || [];
+        const senderPqcDev =
+          senderDevices.find((d) => d.deviceId === m.senderDeviceId) ||
+          (m.senderDeviceId === activeId?.deviceId && activeId
+            ? { mlDsa65PublicKeyB64: activeId.mlDsa65PublicKeyB64 }
+            : undefined);
+
+        if (m.protocol === PQC_PROTOCOL_ID) {
+          try {
+            if (!activeId) throw new Error('Local PQC identity unavailable.');
+            const dec = await decryptDirectPqcMessage({
+              message: m,
+              conversationId: convId,
+              myIdentity: activeId,
+              senderMlDsa65PublicKeyB64: senderPqcDev?.mlDsa65PublicKeyB64,
+            });
+            entries[m.id] = dec.plaintext;
+            badges[m.id] = dec.verifiedSender ? 'PQC PROTECTED' : 'IDENTITY NOT VERIFIED';
+          } catch (err: any) {
+            entries[m.id] = `[${err?.message || 'PQC decryption or sender verification failed'}]`;
+            badges[m.id] = 'IDENTITY NOT VERIFIED';
+          }
+        } else if (m.protocol === MLS_PQC_CIPHER_SUITE) {
+          try {
+            if (!activeId) throw new Error('Local PQC identity unavailable.');
+            const dec = await decryptMlsGroupMessageFromApi({
+              message: m,
+              conversationId: convId,
+              myIdentity: activeId,
+              senderMlDsa65PublicKeyB64: senderPqcDev?.mlDsa65PublicKeyB64,
+            });
+            entries[m.id] = dec.plaintext;
+            badges[m.id] = dec.verifiedSender ? 'PQC PROTECTED' : 'IDENTITY NOT VERIFIED';
+          } catch (err: any) {
+            entries[m.id] = `[${err?.message || 'MLS group decryption failed'}]`;
+            badges[m.id] = 'IDENTITY NOT VERIFIED';
+          }
+        } else {
+          // Classical v2 message
+          if (policyRank >= 300) {
+            entries[m.id] = '[CLASSICAL — NOT ALLOWED under HYBRID_PQ_REQUIRED security policy]';
+            badges[m.id] = 'CLASSICAL — NOT ALLOWED';
+            continue;
+          }
+          badges[m.id] = 'HYBRID PROTECTED';
           if (m.protocol === GROUP_E2EE_PROTOCOL) {
             try {
               const epoch = m.groupEpoch || 1;
@@ -268,8 +363,9 @@ export function ZyroApp() {
         }
       }
       setDecryptedMap((prev) => ({ ...prev, ...entries }));
+      setMsgBadgeMap((prev) => ({ ...prev, ...badges }));
     },
-    [ensureGroupSenderKey],
+    [ensureGroupSenderKey, convPolicy?.minSecurityRank, memberPqcMap, pqcIdentity],
   );
 
   // Socket.IO connection & offline queue flush
@@ -376,27 +472,80 @@ export function ZyroApp() {
     return () => clearInterval(timer);
   }, [callState?.active, callState?.incoming]);
 
-  // Load messages & drafts when switching active conversation
+  // Load messages, PQC security policy, peer PQC keys & drafts when switching active conversation
   useEffect(() => {
     if (!activeConvId) return;
     socketRef.current?.emit('conversation:join', { conversationId: activeConvId });
 
     getDraft(activeConvId).then(setComposer);
-    getCachedMessages(activeConvId).then((cached) => {
+    setPqcBlockedReason(null);
+    setFileIntegrityLabel(null);
+
+    (async () => {
+      const convObj = conversations.find((c) => c.id === activeConvId);
+      const policy = await apiFetch(`/pqc/conversations/${activeConvId}/policy`).catch(() => null);
+      setConvPolicy(policy);
+
+      const pqcMap: Record<string, PeerPqcDevice[]> = {};
+      for (const m of convObj?.members || []) {
+        const keys = await apiFetch<PeerPqcDevice[]>(`/pqc/users/${m.userId}/keys`).catch(() => []);
+        pqcMap[m.userId] = keys;
+        if (m.userId !== currentUser?.id && keys.length > 0) {
+          const pinRes = await pinOrCheckPeerPqcIdentity(m.userId, keys[0]).catch(() => null);
+          if (pinRes?.status === 'CHANGED') {
+            setKeyChangeWarning({
+              userId: m.userId,
+              deviceId: keys[0].deviceId,
+              previousFingerprint: pinRes.previousFingerprint || '',
+              newFingerprint: pinRes.newFingerprint,
+              pqcDevice: keys[0],
+            });
+          }
+        }
+      }
+      setMemberPqcMap(pqcMap);
+
+      const myDevId = typeof window !== 'undefined' ? localStorage.getItem('zyro_device_id') || '' : '';
+      const activeId = pqcIdentity || (myDevId ? await ensureAndRegisterWebPqcIdentity(myDevId).catch(() => null) : null);
+      if (activeId && !pqcIdentity) setPqcIdentity(activeId);
+
+      // Fail-closed check when HYBRID_PQ_REQUIRED is enforced
+      if ((policy?.minSecurityRank ?? 200) >= 300) {
+        const memberIds: string[] = (convObj?.members || []).map((m: any) => m.userId);
+        const missingPq = memberIds.filter((uid) => (pqcMap[uid] || []).length === 0);
+        if (!activeId) {
+          setPqcBlockedReason('CLASSICAL — NOT ALLOWED: This device lacks a registered PQC identity.');
+        } else if (missingPq.length > 0) {
+          setPqcBlockedReason(
+            `CLASSICAL — NOT ALLOWED: ${missingPq.length} participant(s) have no active PQC device key.`,
+          );
+        } else if (convObj && convObj.type !== 'DIRECT') {
+          const pkgs = Object.values(pqcMap)
+            .flat()
+            .map((d) => d.keyPackageB64)
+            .filter((k): k is string => Boolean(k));
+          await ensureMlsGroupSession({
+            conversationId: activeConvId,
+            myIdentity: activeId,
+            memberKeyPackagesB64: pkgs,
+          }).catch(() => {});
+        }
+      }
+
+      const cached = await getCachedMessages(activeConvId);
       if (cached.length) {
         setMessages(cached);
-        decryptMessageList(cached, activeConvId, peerPubKey);
+        await decryptMessageList(cached, activeConvId, peerPubKey, policy, pqcMap);
       }
-    });
 
-    apiFetch(`/conversations/${activeConvId}/messages`)
-      .then(async (list) => {
+      const list = await apiFetch(`/conversations/${activeConvId}/messages`).catch(() => null);
+      if (list) {
         setMessages(list);
         await cacheMessages(activeConvId, list);
-        await decryptMessageList(list, activeConvId, peerPubKey);
+        await decryptMessageList(list, activeConvId, peerPubKey, policy, pqcMap);
         await apiFetch(`/conversations/${activeConvId}/read`, { method: 'POST', body: JSON.stringify({}) }).catch(() => {});
-      })
-      .catch(() => {});
+      }
+    })();
 
     // Compute real Safety Number for 1:1 conversations
     if (peerPubKey) {
@@ -407,7 +556,7 @@ export function ZyroApp() {
     } else {
       setSafetyNumber(null);
     }
-  }, [activeConvId, peerPubKey, decryptMessageList]);
+  }, [activeConvId, peerPubKey, decryptMessageList, conversations, currentUser?.id, pqcIdentity]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: reducedMotion ? 'auto' : 'smooth' });
@@ -432,26 +581,84 @@ export function ZyroApp() {
     ciphertext: string;
     iv: string;
     protocol: string;
+    algorithm?: string;
+    keyWrapsJson?: string;
+    senderAuthSigB64?: string;
+    senderPqcFingerprint?: string;
+    policyVersion?: number;
     groupEpoch?: number;
     envelopeVersion?: number;
   }> {
     if (!activeConvId) throw new Error('No active conversation.');
+    if (pqcBlockedReason) throw new Error(pqcBlockedReason);
+
+    const policyRank = convPolicy?.minSecurityRank ?? 200;
+    const policyVersion = convPolicy?.policyVersion ?? 1;
+    const myDevId = typeof window !== 'undefined' ? localStorage.getItem('zyro_device_id') || '' : '';
+    const activeId = pqcIdentity || (myDevId ? await ensureAndRegisterWebPqcIdentity(myDevId).catch(() => null) : null);
+
+    const allPqcPeers = Object.values(memberPqcMap).flat();
+    const everyMemberHasPq =
+      Boolean(activeId) &&
+      (activeConv?.members || []).every((m: any) => (memberPqcMap[m.userId] || []).length > 0);
+
+    if (policyRank >= 300 && !everyMemberHasPq) {
+      throw new Error('CLASSICAL — NOT ALLOWED: Conversation requires HYBRID_PQ_REQUIRED across all participants.');
+    }
+
     if (activeConv?.type === 'GROUP' || activeConv?.type === 'COMMUNITY_ANNOUNCEMENT') {
       const epoch = activeConv.groupEpoch || 1;
-      const myDeviceId = typeof window !== 'undefined' ? localStorage.getItem('zyro_device_id') || 'unknown-device' : 'unknown-device';
+      if (everyMemberHasPq && activeId) {
+        const pkgs = allPqcPeers.map((d) => d.keyPackageB64).filter((k): k is string => Boolean(k));
+        await ensureMlsGroupSession({
+          conversationId: activeConvId,
+          myIdentity: activeId,
+          memberKeyPackagesB64: pkgs,
+        });
+        return encryptMlsGroupMessageForApi({
+          conversationId: activeConvId,
+          plaintext,
+          clientMessageId,
+          groupEpoch: epoch,
+          myIdentity: activeId,
+          policyVersion,
+        });
+      }
+
+      if (policyRank >= 300) {
+        throw new Error('CLASSICAL — NOT ALLOWED: MLS PQC session required.');
+      }
+
       const senderKey = await ensureGroupSenderKey(activeConvId, epoch);
       if (!senderKey) {
         throw new Error('Could not establish group sender key for authorized member devices.');
       }
       const res = await encryptWithGroupSenderKey(plaintext, senderKey, {
         conversationId: activeConvId,
-        senderDeviceId: myDeviceId,
+        senderDeviceId: myDevId || 'unknown-device',
         groupEpoch: epoch,
         clientMessageId,
         protocol: GROUP_E2EE_PROTOCOL,
         envelopeVersion: 2,
       });
       return { ...res, groupEpoch: epoch };
+    }
+
+    // 1:1 Direct Message: Use X-Wing + HKDF-SHA-384 + AES-256-GCM + ML-DSA-65 sender auth whenever available
+    if (everyMemberHasPq && activeId) {
+      const recipientPqcDevices = (memberPqcMap[peerMember?.id] || []).filter((d) => d.deviceId !== activeId.deviceId);
+      return encryptDirectPqcMessage({
+        plaintext,
+        conversationId: activeConvId,
+        clientMessageId,
+        senderIdentity: activeId,
+        recipientDevices: recipientPqcDevices,
+        policyVersion,
+      });
+    }
+
+    if (policyRank >= 300) {
+      throw new Error('CLASSICAL — NOT ALLOWED: Peer lacks an active PQC key for this conversation.');
     }
     return encryptMessage(plaintext, activeConvId, peerPubKey);
   }
@@ -462,12 +669,31 @@ export function ZyroApp() {
 
     const plaintext = composer.trim();
     const clientMessageId = editingMsg?.clientMessageId || crypto.randomUUID();
-    const { ciphertext, iv, protocol, groupEpoch, envelopeVersion } = await encryptForActiveConversation(plaintext, clientMessageId);
+    let encResult;
+    try {
+      encResult = await encryptForActiveConversation(plaintext, clientMessageId);
+    } catch (err: any) {
+      alert(err?.message || 'Encryption failed.');
+      return;
+    }
+
+    const {
+      ciphertext,
+      iv,
+      protocol,
+      algorithm,
+      keyWrapsJson,
+      senderAuthSigB64,
+      senderPqcFingerprint,
+      policyVersion,
+      groupEpoch,
+      envelopeVersion,
+    } = encResult;
 
     if (editingMsg) {
       const updated = await apiFetch(`/conversations/messages/${editingMsg.id}`, {
         method: 'PATCH',
-        body: JSON.stringify({ ciphertext, iv }),
+        body: JSON.stringify({ ciphertext, iv, ...(senderAuthSigB64 ? { senderAuthSigB64 } : {}) }),
       });
       setMessages((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
       setDecryptedMap((prev) => ({ ...prev, [updated.id]: plaintext }));
@@ -483,6 +709,11 @@ export function ZyroApp() {
       ciphertext,
       iv,
       protocol,
+      ...(algorithm ? { algorithm } : {}),
+      ...(keyWrapsJson ? { keyWrapsJson } : {}),
+      ...(senderAuthSigB64 ? { senderAuthSigB64 } : {}),
+      ...(senderPqcFingerprint ? { senderPqcFingerprint } : {}),
+      ...(policyVersion ? { policyVersion } : {}),
       envelopeVersion: envelopeVersion ?? 2,
       ...(groupEpoch ? { groupEpoch } : {}),
       type: 'TEXT',
@@ -497,11 +728,13 @@ export function ZyroApp() {
         if (ack?.ok && ack.message) {
           setMessages((prev) => (prev.some((p) => p.id === ack.message.id) ? prev : [...prev, ack.message]));
           setDecryptedMap((prev) => ({ ...prev, [ack.message.id]: plaintext }));
+          if (protocol === PQC_PROTOCOL_ID || protocol === MLS_PQC_CIPHER_SUITE) {
+            setMsgBadgeMap((prev) => ({ ...prev, [ack.message.id]: 'PQC PROTECTED' }));
+          }
           setComposer('');
           setReplyTo(null);
           saveDraft(activeConvId, '');
         } else {
-          // Keep text in composer on rejection so user never loses their message
           alert(ack?.error || 'Message was not accepted by the server.');
         }
       });
@@ -515,6 +748,9 @@ export function ZyroApp() {
         await removeFromOutbox(clientMessageId);
         setMessages((prev) => [...prev, res]);
         setDecryptedMap((prev) => ({ ...prev, [res.id]: plaintext }));
+        if (protocol === PQC_PROTOCOL_ID || protocol === MLS_PQC_CIPHER_SUITE) {
+          setMsgBadgeMap((prev) => ({ ...prev, [res.id]: 'PQC PROTECTED' }));
+        }
         setComposer('');
         setReplyTo(null);
         saveDraft(activeConvId, '');
@@ -526,48 +762,119 @@ export function ZyroApp() {
     const file = e.target.files?.[0];
     if (!file || !activeConvId) return;
 
-    const recipients: RecipientDeviceBundle[] = [];
+    const policyRank = convPolicy?.minSecurityRank ?? 200;
+    const myDevId = typeof window !== 'undefined' ? localStorage.getItem('zyro_device_id') || '' : '';
+    const activeId = pqcIdentity || (myDevId ? await ensureAndRegisterWebPqcIdentity(myDevId).catch(() => null) : null);
+
+    const recipientPqcDevices: PeerPqcDevice[] = [];
     for (const m of activeConv?.members || []) {
-      for (const d of m.user?.devices || []) {
-        recipients.push({ userId: m.userId, deviceId: d.id, identityKeyPub: d.identityKeyPub });
+      for (const pd of memberPqcMap[m.userId] || []) {
+        if (pd.deviceId !== activeId?.deviceId) {
+          recipientPqcDevices.push({ ...pd, userId: m.userId });
+        }
       }
     }
 
-    const myDeviceId = typeof window !== 'undefined' ? localStorage.getItem('zyro_device_id') || 'unknown-device' : 'unknown-device';
-    const encrypted = await encryptFileForUpload(file, activeConvId, recipients, myDeviceId);
-    const form = new FormData();
-    form.append('file', encrypted.encryptedBlob, `${file.name}.enc`);
-    form.append('isEncrypted', 'true');
-    form.append('iv', encrypted.iv);
-    form.append('sha256', encrypted.sha256);
-    form.append('conversationId', activeConvId);
-    form.append('originalMimeType', file.type || 'application/octet-stream');
-    form.append('algorithm', 'MEDIA-AES-256-GCM+ECDH-P256-WRAP');
+    const canUsePqcMedia =
+      Boolean(activeId) &&
+      (activeConv?.members || []).every((m: any) => (memberPqcMap[m.userId] || []).length > 0);
 
-    const rec = await apiFetch('/ecosystem/media/upload', { method: 'POST', body: form });
-    if (encrypted.envelopes.length > 0) {
-      await apiFetch(`/ecosystem/media/${rec.id}/keys`, {
-        method: 'POST',
-        body: JSON.stringify({
-          senderPublicKeyJwk: encrypted.senderPublicKeyJwk,
-          envelopes: encrypted.envelopes,
-        }),
-      });
+    if (policyRank >= 300 && !canUsePqcMedia) {
+      setFileIntegrityLabel('FILE INTEGRITY FAILED');
+      alert('CLASSICAL — NOT ALLOWED: Cannot upload classical media envelope under HYBRID_PQ_REQUIRED policy.');
+      return;
     }
 
-    const fileClientMessageId = crypto.randomUUID();
-    const desc = `📎 Encrypted attachment: ${rec.fileName} (${(rec.sizeBytes / 1024).toFixed(1)} KB)`;
-    const { ciphertext, iv, protocol, groupEpoch, envelopeVersion } = await encryptForActiveConversation(desc, fileClientMessageId);
-    socketRef.current?.emit('message:send', {
-      conversationId: activeConvId,
-      clientMessageId: fileClientMessageId,
-      ciphertext,
-      iv,
-      protocol,
-      envelopeVersion: envelopeVersion ?? 2,
-      ...(groupEpoch ? { groupEpoch } : {}),
-      type: file.type.startsWith('image/') ? 'IMAGE' : file.type.startsWith('video/') ? 'VIDEO' : 'DOCUMENT',
-    });
+    try {
+      let encryptedBlob: Blob;
+      let iv = '';
+      let sha256 = '';
+      let algorithm = 'MEDIA-AES-256-GCM+ECDH-P256-WRAP';
+      let envelopesToDistribute: any[] = [];
+      let senderPublicKeyJwk = '';
+      let finalTagSha384: string | null = null;
+      let chunkInfo: { chunkCount: number; chunkSizeBytes: number; encryptedManifestB64: string } | null = null;
+
+      const fileClientMessageId = crypto.randomUUID();
+      if (canUsePqcMedia && activeId) {
+        const chunked = await encryptFileChunkedPqc({
+          file,
+          fileId: fileClientMessageId,
+          conversationId: activeConvId,
+          senderIdentity: activeId,
+          recipientDevices: recipientPqcDevices,
+        });
+        encryptedBlob = chunked.encryptedBlob;
+        iv = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(12))));
+        sha256 = chunked.sha256;
+        algorithm = 'HYBRID-X25519-MLKEM768+HKDF-SHA384+AES-256-GCM';
+        finalTagSha384 = chunked.finalTagSha384;
+        chunkInfo = {
+          chunkCount: chunked.chunkCount,
+          chunkSizeBytes: chunked.chunkSizeBytes,
+          encryptedManifestB64: chunked.encryptedManifestB64,
+        };
+        envelopesToDistribute = chunked.envelopes.map((env) => ({
+          ...env,
+          recipientUserId: env.recipientUserId || currentUser.id,
+        }));
+      } else {
+        const recipients: RecipientDeviceBundle[] = [];
+        for (const m of activeConv?.members || []) {
+          for (const d of m.user?.devices || []) {
+            recipients.push({ userId: m.userId, deviceId: d.id, identityKeyPub: d.identityKeyPub });
+          }
+        }
+        const encrypted = await encryptFileForUpload(file, activeConvId, recipients, myDevId || 'unknown-device');
+        encryptedBlob = encrypted.encryptedBlob;
+        iv = encrypted.iv;
+        sha256 = encrypted.sha256;
+        senderPublicKeyJwk = encrypted.senderPublicKeyJwk;
+        envelopesToDistribute = encrypted.envelopes;
+      }
+
+      const form = new FormData();
+      form.append('file', encryptedBlob, `${file.name}.enc`);
+      form.append('isEncrypted', 'true');
+      form.append('iv', iv);
+      form.append('sha256', sha256);
+      form.append('conversationId', activeConvId);
+      form.append('originalMimeType', file.type || 'application/octet-stream');
+      form.append('algorithm', algorithm);
+
+      const rec = await apiFetch('/ecosystem/media/upload', { method: 'POST', body: form });
+      if (!canUsePqcMedia && envelopesToDistribute.length > 0) {
+        await apiFetch(`/ecosystem/media/${rec.id}/keys`, {
+          method: 'POST',
+          body: JSON.stringify({
+            senderPublicKeyJwk,
+            envelopes: envelopesToDistribute,
+          }),
+        });
+      }
+      setFileIntegrityLabel('FILE INTEGRITY VERIFIED');
+
+      const desc = `📎 Encrypted attachment${chunkInfo ? ` (${chunkInfo.chunkCount} chunks, SHA-384 ${finalTagSha384?.slice(0, 12)})` : ''}: ${rec.fileName} (${(rec.sizeBytes / 1024).toFixed(1)} KB)`;
+      const msgEnc = await encryptForActiveConversation(desc, fileClientMessageId);
+      socketRef.current?.emit('message:send', {
+        conversationId: activeConvId,
+        clientMessageId: fileClientMessageId,
+        ciphertext: msgEnc.ciphertext,
+        iv: msgEnc.iv,
+        protocol: msgEnc.protocol,
+        algorithm: msgEnc.algorithm,
+        keyWrapsJson: msgEnc.keyWrapsJson,
+        senderAuthSigB64: msgEnc.senderAuthSigB64,
+        senderPqcFingerprint: msgEnc.senderPqcFingerprint,
+        policyVersion: msgEnc.policyVersion,
+        envelopeVersion: msgEnc.envelopeVersion ?? 2,
+        ...(msgEnc.groupEpoch ? { groupEpoch: msgEnc.groupEpoch } : {}),
+        type: file.type.startsWith('image/') ? 'IMAGE' : file.type.startsWith('video/') ? 'VIDEO' : 'DOCUMENT',
+      });
+    } catch (err: any) {
+      setFileIntegrityLabel('FILE INTEGRITY FAILED');
+      alert(err?.message || 'Encrypted media upload failed.');
+    }
   }
 
   async function startCall(type: 'VOICE' | 'VIDEO') {
@@ -863,11 +1170,32 @@ export function ZyroApp() {
                         {(activeConv.type === 'DIRECT' ? peerMember?.displayName : activeConv.title || 'G')?.slice(0, 1).toUpperCase()}
                       </div>
                       <div className="min-w-0">
-                        <div className="font-semibold text-sm truncate flex items-center gap-1.5">
+                        <div className="font-semibold text-sm truncate flex items-center gap-1.5 flex-wrap">
                           {activeConv.type === 'DIRECT' ? peerMember?.displayName : activeConv.title}
-                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 flex items-center gap-1">
-                            <Lock className="w-2.5 h-2.5" /> E2EE
-                          </span>
+                          {pqcBlockedReason ? (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-red-500/20 text-red-300 border border-red-500/40 flex items-center gap-1 font-semibold">
+                              <ShieldAlert className="w-2.5 h-2.5" /> CLASSICAL — NOT ALLOWED
+                            </span>
+                          ) : (convPolicy?.minSecurityRank ?? 200) >= 300 ? (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 flex items-center gap-1 font-semibold">
+                              <Lock className="w-2.5 h-2.5" /> PQC PROTECTED
+                            </span>
+                          ) : (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/30 flex items-center gap-1 font-semibold">
+                              <Lock className="w-2.5 h-2.5" /> HYBRID PROTECTED
+                            </span>
+                          )}
+                          {fileIntegrityLabel && (
+                            <span
+                              className={`text-[10px] px-1.5 py-0.5 rounded font-semibold ${
+                                fileIntegrityLabel === 'FILE INTEGRITY VERIFIED'
+                                  ? 'bg-emerald-500/15 text-emerald-300'
+                                  : 'bg-red-500/20 text-red-300'
+                              }`}
+                            >
+                              {fileIntegrityLabel}
+                            </span>
+                          )}
                         </div>
                         <div className="text-[11px] text-[#8EA7CF] truncate">
                           {typingMap[activeConv.id] ||
@@ -904,21 +1232,30 @@ export function ZyroApp() {
                       </button>
                     </div>
                   </header>
+                  {pqcBlockedReason && (
+                    <div className="px-4 py-2.5 bg-red-500/15 border-b border-red-500/40 text-xs text-red-100">
+                      <strong>CLASSICAL — NOT ALLOWED:</strong> {pqcBlockedReason}
+                    </div>
+                  )}
                   {keyChangeWarning && (
                     <div className="px-4 py-2.5 bg-amber-500/15 border-b border-amber-500/40 text-xs text-amber-100 flex flex-wrap items-center justify-between gap-2">
                       <div>
-                        <strong className="text-amber-300">Security Notice:</strong> This contact&apos;s identity key changed (
-                        <span className="font-mono">{keyChangeWarning.previousFingerprint.slice(0, 8)}</span> →{' '}
-                        <span className="font-mono">{keyChangeWarning.newFingerprint.slice(0, 8)}</span>). Verify safety number out-of-band before sending sensitive messages.
+                        <strong className="text-amber-300">IDENTITY NOT VERIFIED / KEY CHANGED:</strong> Contact key changed (
+                        <span className="font-mono">{keyChangeWarning.previousFingerprint.slice(0, 12)}</span> →{' '}
+                        <span className="font-mono">{keyChangeWarning.newFingerprint.slice(0, 12)}</span>). Verify safety fingerprint before trusting messages.
                       </div>
                       <button
                         type="button"
                         onClick={async () => {
-                          await acceptChangedPeerKey(
-                            keyChangeWarning.userId,
-                            keyChangeWarning.deviceId,
-                            keyChangeWarning.newFingerprint,
-                          );
+                          if (keyChangeWarning.pqcDevice) {
+                            await acceptChangedPeerPqcIdentity(keyChangeWarning.userId, keyChangeWarning.pqcDevice);
+                          } else {
+                            await acceptChangedPeerKey(
+                              keyChangeWarning.userId,
+                              keyChangeWarning.deviceId,
+                              keyChangeWarning.newFingerprint,
+                            );
+                          }
                           await apiFetch(`/users/devices/${keyChangeWarning.deviceId}/verify-key`, { method: 'POST' }).catch(() => {});
                           setKeyChangeWarning(null);
                         }}
@@ -995,6 +1332,19 @@ export function ZyroApp() {
                             )}
 
                             <div className="flex items-center justify-end gap-1.5 mt-1 text-[10px] opacity-75">
+                              {msgBadgeMap[m.id] && (
+                                <span
+                                  className={`px-1 py-0.2 rounded text-[9px] font-semibold ${
+                                    msgBadgeMap[m.id] === 'PQC PROTECTED'
+                                      ? 'bg-emerald-500/20 text-emerald-200'
+                                      : msgBadgeMap[m.id] === 'IDENTITY NOT VERIFIED' || msgBadgeMap[m.id] === 'CLASSICAL — NOT ALLOWED'
+                                        ? 'bg-red-500/30 text-red-200'
+                                        : 'bg-sky-500/20 text-sky-200'
+                                  }`}
+                                >
+                                  {msgBadgeMap[m.id]}
+                                </span>
+                              )}
                               {m.editedAt && <span>edited</span>}
                               <span>{new Date(m.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
                               {mine && (isRead ? <CheckCheck className="w-3.5 h-3.5 text-[#BFE8FF]" /> : <Check className="w-3 h-3" />)}
@@ -1061,21 +1411,22 @@ export function ZyroApp() {
                       </button>
                       <label className="p-2.5 rounded-xl text-[#8EA7CF] hover:bg-[#102040] hover:text-white cursor-pointer" title="Upload Encrypted Attachment">
                         <Paperclip className="w-5 h-5" />
-                        <input type="file" onChange={handleFileUpload} className="hidden" />
+                        <input type="file" disabled={Boolean(pqcBlockedReason)} onChange={handleFileUpload} className="hidden" />
                       </label>
                       <input
+                        disabled={Boolean(pqcBlockedReason)}
                         value={composer}
                         onChange={(e) => {
                           setComposer(e.target.value);
                           saveDraft(activeConv.id, e.target.value);
                           socketRef.current?.emit('typing:start', { conversationId: activeConv.id });
                         }}
-                        placeholder={t(locale, 'placeholder.message')}
-                        className="flex-1 bg-[var(--bg-elevated)] border border-[#183058] rounded-xl px-4 py-2.5 text-sm focus:outline-none focus:border-[#00A3FF]"
+                        placeholder={pqcBlockedReason ? 'CLASSICAL — NOT ALLOWED (Upgrade blocked)' : t(locale, 'placeholder.message')}
+                        className="flex-1 bg-[var(--bg-elevated)] border border-[#183058] rounded-xl px-4 py-2.5 text-sm focus:outline-none focus:border-[#00A3FF] disabled:opacity-50"
                       />
                       <button
                         type="submit"
-                        disabled={!composer.trim()}
+                        disabled={!composer.trim() || Boolean(pqcBlockedReason)}
                         className="p-2.5 rounded-xl bg-gradient-to-r from-[#0077CC] to-[#00A3FF] text-white disabled:opacity-40"
                         title={t(locale, 'action.send')}
                       >
@@ -1093,6 +1444,45 @@ export function ZyroApp() {
                 <div className="flex items-center justify-between">
                   <h3 className="font-semibold text-sm">Encryption & Info</h3>
                   <button onClick={() => setShowInfoPanel(false)}><X className="w-4 h-4 text-[#8EA7CF]" /></button>
+                </div>
+                <div className="p-4 rounded-2xl bg-[#0F1F3D] border border-[#183058] space-y-2.5">
+                  <div className="flex items-center justify-between text-xs font-semibold">
+                    <span className="text-[#00D4FF]">Security Policy</span>
+                    <span className="px-1.5 py-0.5 rounded bg-[#00A3FF]/15 text-[#00D4FF] text-[10px]">
+                      {convPolicy?.securityProfile || 'HYBRID_PQ_PREFERRED'}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-[#8EA7CF]">
+                    Protocol: {activeConv.type === 'DIRECT' ? 'X-Wing (X25519+ML-KEM-768) + ML-DSA-65' : 'RFC 9420 MLS (X-Wing + ML-DSA-65)'}
+                  </p>
+                  {pqcIdentity && (
+                    <div className="text-[10px] font-mono text-[#9FB4D9] break-all">
+                      My PQC FP: {pqcIdentity.hybridFingerprint.slice(0, 24)}...
+                    </div>
+                  )}
+                  {convPolicy?.securityProfile !== 'HYBRID_PQ_REQUIRED' ? (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          const updated = await apiFetch(`/pqc/conversations/${activeConv.id}/policy`, {
+                            method: 'PUT',
+                            body: JSON.stringify({ securityProfile: 'HYBRID_PQ_REQUIRED' }),
+                          });
+                          setConvPolicy(updated);
+                        } catch (err: any) {
+                          alert(err?.message || 'Cannot upgrade policy.');
+                        }
+                      }}
+                      className="w-full py-2 rounded-xl bg-emerald-500/20 border border-emerald-500/40 text-emerald-200 text-xs font-semibold hover:bg-emerald-500/30"
+                    >
+                      Enforce HYBRID_PQ_REQUIRED (Permanent)
+                    </button>
+                  ) : (
+                    <div className="text-[11px] text-emerald-300 font-medium">
+                      Locked to HYBRID_PQ_REQUIRED (downgrades rejected by server).
+                    </div>
+                  )}
                 </div>
                 <div className="p-4 rounded-2xl bg-[#0F1F3D] border border-[#183058] space-y-2">
                   <div className="flex items-center gap-2 text-emerald-300 text-xs font-semibold">

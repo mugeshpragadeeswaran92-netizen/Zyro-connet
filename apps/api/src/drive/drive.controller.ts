@@ -123,11 +123,15 @@ export class DriveController {
     @Body()
     body: {
       senderPublicKeyJwk: string;
+      senderPqcFingerprint?: string;
+      algorithm?: string;
       envelopes: Array<{
         recipientUserId: string;
         recipientDeviceId: string;
         wrappedKey: string;
         wrapIv: string;
+        kemCiphertextB64?: string;
+        algorithm?: string;
         aadEncoding?: string;
       }>;
     },
@@ -137,6 +141,8 @@ export class DriveController {
       deviceId: user.deviceId,
       fileRecordId,
       senderPublicKeyJwk: body.senderPublicKeyJwk,
+      senderPqcFingerprint: body.senderPqcFingerprint,
+      algorithm: body.algorithm,
       envelopes: body.envelopes,
     });
   }

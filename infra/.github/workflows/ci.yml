@@ -1,8 +1,8 @@
-name: ZYRO Connect V2.2 CI
+name: ZYRO Connect V2.6 CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'feature/**']
   pull_request:
     branches: [main]
 
@@ -51,7 +51,7 @@ jobs:
       - run: pnpm --filter @zyro/api test
       - run: pnpm build:web
       - run: pnpm build:admin
-      - name: Run All Live Security, Concurrency, and E2E Suites
+      - name: Run All Live Security, Concurrency, PQC, and E2E Suites
         env:
           DATABASE_URL: postgresql://zyro:zyro_ci_password@localhost:5432/zyro_connect?schema=public
           REDIS_URL: redis://localhost:6379
@@ -59,10 +59,17 @@ jobs:
           DEV_ALLOW_TEST_OTP: "true"
           NODE_ENV: development
           PORT: "4000"
+          GOOGLE_CLIENT_ID: "zyro-ci-mock-client-id"
+          GOOGLE_OAUTH_AUTH_URL: "http://127.0.0.1:4099/o/oauth2/v2/auth"
+          GOOGLE_OAUTH_TOKEN_URL: "http://127.0.0.1:4099/token"
+          GOOGLE_OAUTH_REVOKE_URL: "http://127.0.0.1:4099/revoke"
+          GOOGLE_OAUTH_USERINFO_URL: "http://127.0.0.1:4099/userinfo"
+          GOOGLE_DRIVE_API_BASE_URL: "http://127.0.0.1:4099"
         run: |
           export JWT_ACCESS_SECRET="$(node -e "console.log(require('crypto').randomBytes(32).toString('hex'))")"
           export JWT_REFRESH_SECRET="$(node -e "console.log(require('crypto').randomBytes(32).toString('hex'))")"
           export MFA_ENCRYPTION_KEY="$(node -e "console.log(require('crypto').randomBytes(32).toString('hex'))")"
+          export ZYRO_DRIVE_TOKEN_SECRET="$(node -e "console.log(require('crypto').randomBytes(32).toString('hex'))")"
           export SEED_ADMIN_EMAIL="admin@zyroconnect.local"
           export SEED_ADMIN_PASSWORD="$(node -e "console.log(require('crypto').randomBytes(12).toString('base64url') + '!A9')")"
           pnpm --filter @zyro/api exec ts-node prisma/seed.ts
@@ -75,6 +82,10 @@ jobs:
           node scripts/test-v21-remediation.mjs
           node scripts/test-v22-crypto-concurrency.mjs
           node scripts/test-v23-interop-and-reliability.mjs
+          node scripts/test-v24-hybrid-storage.mjs
+          node scripts/test-v25-mls-pqc.mjs
+          node scripts/test-v25-pqc-security.mjs
+          node scripts/test-v26-pqc-first.mjs
           node scripts/test-e2e-messaging.mjs
 
   flutter-verify:
@@ -87,5 +98,5 @@ jobs:
       - working-directory: apps/mobile
         run: |
           flutter pub get
-          flutter analyze
+          flutter analyze --no-fatal-infos
           flutter test

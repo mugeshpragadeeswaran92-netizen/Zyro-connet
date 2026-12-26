@@ -9,6 +9,7 @@ import {
 } from '@nestjs/common';
 import { PrismaService } from '../common/prisma.service';
 import { canonicalizeP256Jwk, parseStrictPublicP256Jwk } from '../common/crypto-identity';
+import { PQC_ALGORITHM_ID } from '@zyro/shared';
 import {
   decryptSecretAtRest,
   encryptSecretAtRest,
@@ -691,9 +692,56 @@ export class DriveService {
     }
 
     if (meta.sizeBytes !== file.sizeBytes) {
+      await this.prisma.securityMonitorEvent
+        .create({
+          data: {
+            eventType: 'STORAGE_INTEGRITY_FAILED',
+            severity: 'HIGH',
+            userId: params.userId,
+            metadata: { fileRecordId: file.id, reason: 'SIZE_MISMATCH', expected: file.sizeBytes, actual: meta.sizeBytes },
+          },
+        })
+        .catch(() => {});
       throw new BadRequestException(
         `Drive upload verification failed: expected ${file.sizeBytes} bytes, Drive reports ${meta.sizeBytes} bytes.`,
       );
+    }
+
+    // V2.6 FIX: Verify Drive object identity (appProperties.zyroFileId & zyroSha256) so clients cannot attach unrelated Drive objects
+    if (meta.appProperties) {
+      if (meta.appProperties.zyroFileId && meta.appProperties.zyroFileId !== file.id) {
+        await this.prisma.securityMonitorEvent
+          .create({
+            data: {
+              eventType: 'STORAGE_INTEGRITY_FAILED',
+              severity: 'CRITICAL',
+              userId: params.userId,
+              metadata: {
+                fileRecordId: file.id,
+                driveFileId: params.driveFileId,
+                reportedZyroFileId: meta.appProperties.zyroFileId,
+                reason: 'DRIVE_APP_PROPERTIES_FILE_ID_MISMATCH',
+              },
+            },
+          })
+          .catch(() => {});
+        throw new BadRequestException(
+          `Drive upload verification failed: Drive appProperties.zyroFileId (${meta.appProperties.zyroFileId}) does not match ${file.id}.`,
+        );
+      }
+      if (file.sha256 && meta.appProperties.zyroSha256 && meta.appProperties.zyroSha256 !== file.sha256) {
+        await this.prisma.securityMonitorEvent
+          .create({
+            data: {
+              eventType: 'STORAGE_INTEGRITY_FAILED',
+              severity: 'CRITICAL',
+              userId: params.userId,
+              metadata: { fileRecordId: file.id, reason: 'DRIVE_APP_PROPERTIES_SHA256_MISMATCH' },
+            },
+          })
+          .catch(() => {});
+        throw new BadRequestException('Drive upload verification failed: Drive appProperties.zyroSha256 mismatch.');
+      }
     }
 
     const updated = await this.prisma.$transaction(async (tx) => {
@@ -712,10 +760,28 @@ export class DriveService {
         where: { fileRecordId: file.id, status: 'RESERVED' },
         data: { status: 'COMMITTED' },
       });
+      const existingManifest = await tx.driveManifestIntegrity.findUnique({ where: { fileRecordId: file.id } });
+      if (existingManifest) {
+        await tx.driveManifestIntegrity.update({
+          where: { fileRecordId: file.id },
+          data: {
+            driveVerifiedSizeBytes: meta.sizeBytes,
+            driveVerifiedAppProps: meta.appProperties ? (meta.appProperties as any) : undefined,
+            verifiedDriveOwner: true,
+            integrityStatus: existingManifest.integrityStatus === 'TAMPERED' ? 'TAMPERED' : 'VERIFIED',
+            verifiedAt: new Date(),
+          },
+        });
+      }
       return committedFile;
     });
 
-    return { ...updated, resumableSessionUriEnc: undefined, forwardSecrecy: false };
+    return {
+      ...updated,
+      resumableSessionUriEnc: undefined,
+      driveVerified: true,
+      forwardSecrecy: false,
+    };
   }
 
   async abortUpload(userId: string, fileRecordId: string) {
@@ -743,7 +809,17 @@ export class DriveService {
     deviceId: string;
     fileRecordId: string;
     senderPublicKeyJwk: string;
-    envelopes: Array<{ recipientUserId: string; recipientDeviceId: string; wrappedKey: string; wrapIv: string; aadEncoding?: string }>;
+    senderPqcFingerprint?: string;
+    algorithm?: string;
+    envelopes: Array<{
+      recipientUserId: string;
+      recipientDeviceId: string;
+      wrappedKey: string;
+      wrapIv: string;
+      kemCiphertextB64?: string;
+      algorithm?: string;
+      aadEncoding?: string;
+    }>;
   }) {
     const file = await this.prisma.driveFileRecord.findUnique({ where: { id: params.fileRecordId } });
     if (!file || file.ownerId !== params.userId || file.uploadState !== 'COMMITTED' || file.deletedAt) {
@@ -753,20 +829,65 @@ export class DriveService {
       throw new BadRequestException('At least one key envelope is required.');
     }
 
+    const isPqcWrap =
+      params.algorithm === PQC_ALGORITHM_ID ||
+      params.envelopes.some((e) => Boolean(e.kemCiphertextB64) || e.algorithm === PQC_ALGORITHM_ID);
+
+    if (file.conversationId) {
+      const policy = await this.prisma.conversationSecurityPolicy.findUnique({
+        where: { conversationId: file.conversationId },
+      });
+      if ((policy?.minSecurityRank ?? 200) >= 300 && !isPqcWrap) {
+        await this.prisma.securityMonitorEvent
+          .create({
+            data: {
+              eventType: 'DOWNGRADE_REJECTED',
+              severity: 'HIGH',
+              userId: params.userId,
+              deviceId: params.deviceId,
+              metadata: {
+                conversationId: file.conversationId,
+                fileRecordId: file.id,
+                reason: 'CLASSICAL_MEDIA_WRAP_IN_PQ_CONVERSATION',
+              },
+            },
+          })
+          .catch(() => {});
+        throw new BadRequestException(
+          `HYBRID_PQ_REQUIRED conversation forbids classical media key wrapping; use ${PQC_ALGORITHM_ID} with kemCiphertextB64.`,
+        );
+      }
+    }
+
     // Strict sender device identity verification (zero placeholder/admin bypasses)
     const senderDevice = await this.prisma.device.findFirst({
       where: { id: params.deviceId, userId: params.userId, isRevoked: false },
       select: { id: true, identityKeyPub: true },
     });
     if (!senderDevice) throw new ForbiddenException('Sender device revoked or invalid.');
-    try {
-      parseStrictPublicP256Jwk(params.senderPublicKeyJwk);
-      if (canonicalizeP256Jwk(senderDevice.identityKeyPub) !== canonicalizeP256Jwk(params.senderPublicKeyJwk)) {
-        throw new ForbiddenException('senderPublicKeyJwk does not match authenticated device identity key.');
+
+    let resolvedSenderFp: string | null = params.senderPqcFingerprint || null;
+    if (isPqcWrap) {
+      const senderPqc = await this.prisma.devicePqcIdentity.findFirst({
+        where: { deviceId: params.deviceId, userId: params.userId, revokedAt: null },
+      });
+      if (!senderPqc) {
+        throw new ForbiddenException('Sender device lacks an active non-revoked PQC identity.');
       }
-    } catch (err: any) {
-      if (err instanceof ForbiddenException) throw err;
-      throw new BadRequestException(err?.message || 'Invalid senderPublicKeyJwk.');
+      if (params.senderPqcFingerprint && params.senderPqcFingerprint !== senderPqc.hybridFingerprint) {
+        throw new ForbiddenException('senderPqcFingerprint mismatch.');
+      }
+      resolvedSenderFp = senderPqc.hybridFingerprint;
+    } else {
+      try {
+        parseStrictPublicP256Jwk(params.senderPublicKeyJwk);
+        if (canonicalizeP256Jwk(senderDevice.identityKeyPub) !== canonicalizeP256Jwk(params.senderPublicKeyJwk)) {
+          throw new ForbiddenException('senderPublicKeyJwk does not match authenticated device identity key.');
+        }
+      } catch (err: any) {
+        if (err instanceof ForbiddenException) throw err;
+        throw new BadRequestException(err?.message || 'Invalid senderPublicKeyJwk.');
+      }
     }
 
     // Reject duplicate recipientDeviceId
@@ -775,6 +896,9 @@ export class DriveService {
     for (const env of params.envelopes) {
       if (seenDevices.has(env.recipientDeviceId)) {
         throw new BadRequestException(`Duplicate recipientDeviceId rejected: ${env.recipientDeviceId}`);
+      }
+      if (isPqcWrap && !env.kemCiphertextB64) {
+        throw new BadRequestException(`Missing kemCiphertextB64 for PQC media key envelope to ${env.recipientDeviceId}`);
       }
       seenDevices.add(env.recipientDeviceId);
       recipientUserIds.add(env.recipientUserId);
@@ -800,17 +924,34 @@ export class DriveService {
       select: { id: true, userId: true, identityKeyPub: true },
     });
     const deviceMap = new Map(validDevices.map((d) => [d.id, d]));
+    const pqcDeviceMap = new Map<string, string>();
+    if (isPqcWrap) {
+      const pqcDevs = await this.prisma.devicePqcIdentity.findMany({
+        where: { deviceId: { in: [...seenDevices] }, revokedAt: null },
+        select: { deviceId: true, userId: true },
+      });
+      for (const pd of pqcDevs) pqcDeviceMap.set(pd.deviceId, pd.userId);
+    }
+
     for (const env of params.envelopes) {
       const d = deviceMap.get(env.recipientDeviceId);
       if (!d || d.userId !== env.recipientUserId) {
         throw new BadRequestException(`Recipient device ${env.recipientDeviceId} is revoked or invalid.`);
       }
-      try {
-        parseStrictPublicP256Jwk(d.identityKeyPub);
-      } catch {
-        throw new BadRequestException(`Recipient device ${env.recipientDeviceId} lacks a valid E2EE P-256 key.`);
+      if (isPqcWrap) {
+        if (pqcDeviceMap.get(env.recipientDeviceId) !== env.recipientUserId) {
+          throw new BadRequestException(`Recipient device ${env.recipientDeviceId} lacks a non-revoked PQC identity.`);
+        }
+      } else {
+        try {
+          parseStrictPublicP256Jwk(d.identityKeyPub);
+        } catch {
+          throw new BadRequestException(`Recipient device ${env.recipientDeviceId} lacks a valid E2EE P-256 key.`);
+        }
       }
     }
+
+    const wrapAlg = isPqcWrap ? PQC_ALGORITHM_ID : 'ECDH-P256+HKDF-SHA256+AES-256-GCM';
 
     // Store key envelopes atomically
     await this.prisma.$transaction(
@@ -818,9 +959,14 @@ export class DriveService {
         this.prisma.driveFileKeyEnvelope.upsert({
           where: { fileRecordId_recipientDeviceId: { fileRecordId: file.id, recipientDeviceId: env.recipientDeviceId } },
           update: {
+            senderUserId: params.userId,
+            senderDeviceId: params.deviceId,
             senderPublicKeyJwk: params.senderPublicKeyJwk,
+            senderPqcFingerprint: resolvedSenderFp,
             wrappedKey: env.wrappedKey,
             wrapIv: env.wrapIv,
+            kemCiphertextB64: env.kemCiphertextB64 || null,
+            algorithm: wrapAlg,
             aadEncoding: env.aadEncoding || null,
           },
           create: {
@@ -828,10 +974,13 @@ export class DriveService {
             senderUserId: params.userId,
             senderDeviceId: params.deviceId,
             senderPublicKeyJwk: params.senderPublicKeyJwk,
+            senderPqcFingerprint: resolvedSenderFp,
             recipientUserId: env.recipientUserId,
             recipientDeviceId: env.recipientDeviceId,
             wrappedKey: env.wrappedKey,
             wrapIv: env.wrapIv,
+            kemCiphertextB64: env.kemCiphertextB64 || null,
+            algorithm: wrapAlg,
             aadEncoding: env.aadEncoding || null,
           },
         }),
@@ -878,6 +1027,7 @@ export class DriveService {
     return {
       fileRecordId: file.id,
       storedEnvelopes: params.envelopes.length,
+      algorithm: wrapAlg,
       permissions: permissionResults,
       forwardSecrecy: false,
     };
@@ -908,9 +1058,14 @@ export class DriveService {
       }
     }
 
-    const envelope = await this.prisma.driveFileKeyEnvelope.findUnique({
-      where: { fileRecordId_recipientDeviceId: { fileRecordId: file.id, recipientDeviceId: deviceId } },
-    });
+    const [envelope, manifestIntegrity] = await Promise.all([
+      this.prisma.driveFileKeyEnvelope.findUnique({
+        where: { fileRecordId_recipientDeviceId: { fileRecordId: file.id, recipientDeviceId: deviceId } },
+      }),
+      this.prisma.driveManifestIntegrity.findUnique({
+        where: { fileRecordId: file.id },
+      }),
+    ]);
 
     return {
       fileRecordId: file.id,
@@ -925,6 +1080,7 @@ export class DriveService {
       algorithm: file.algorithm,
       aadEncoding: file.aadEncoding,
       envelope,
+      manifestIntegrity,
       note: 'Server stores metadata and wrapped key envelopes only; ciphertext is downloaded directly from Google Drive.',
     };
   }

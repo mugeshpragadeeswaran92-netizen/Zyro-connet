@@ -1,22 +1,29 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import { MemberRole } from '@prisma/client';
 import * as crypto from 'crypto';
 import {
   base64ToBytes,
+  buildKtCheckpointPayload,
+  bytesToBase64,
   computeHybridFingerprintHex,
   CRYPTO_PROFILE_REGISTRY,
+  generateMlDsa65KeyPair,
   MLS_PQC_CIPHER_SUITE,
   PQC_EXPECTED_LENGTHS,
+  signMlDsa65,
   verifyMlDsa65,
 } from '@zyro/shared';
 import { PrismaService } from '../common/prisma.service';
 import { verifyEcdsaP256Proof } from '../common/crypto-identity';
 
 const GENESIS_HASH = '0'.repeat(96); // SHA-384 genesis hash
+const KT_LOCK_KEY = 928471029; // PostgreSQL transaction advisory lock key for serializing Key Transparency appends
 
 const FORBIDDEN_RECOVERY_FIELDS = new Set([
   'recoverysecret',
@@ -33,6 +40,20 @@ const FORBIDDEN_RECOVERY_FIELDS = new Set([
 @Injectable()
 export class PqcService {
   constructor(private readonly prisma: PrismaService) {}
+
+  /**
+   * Derives the Key Transparency checkpoint ML-DSA-65 signing keypair from server-configured secret material.
+   * HONEST THREAT MODEL: Protects checkpoint integrity against external tampering or database row drift,
+   * while a compromise of BOTH server secret AND database still requires client-side checkpoint pinning.
+   */
+  private getKtCheckpointKeyPair() {
+    const seedMaterial =
+      process.env.ZYRO_KT_CHECKPOINT_SEED ||
+      process.env.JWT_ACCESS_SECRET ||
+      'zyro-dev-kt-checkpoint-seed-do-not-use-in-prod';
+    const seed = crypto.createHash('sha256').update(`zyro-kt-checkpoint-mldsa65:${seedMaterial}`, 'utf8').digest();
+    return generateMlDsa65KeyPair(new Uint8Array(seed));
+  }
 
   private computeTransparencyEntryHash(params: {
     prevEntryHash: string;
@@ -189,9 +210,11 @@ export class PqcService {
       }
     }
 
-    // Atomic update + hash-chained KeyTransparencyLog append
+    // Atomic update + globally serialized hash-chained KeyTransparencyLog append + signed checkpoint
     const result = await this.prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM "Device" WHERE id = ${params.deviceId} FOR UPDATE`;
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(${KT_LOCK_KEY})`;
+
       const identity = await tx.devicePqcIdentity.upsert({
         where: { deviceId: params.deviceId },
         update: {
@@ -250,6 +273,28 @@ export class PqcService {
         },
       });
 
+      const treeSize = await tx.keyTransparencyLog.count();
+      const cpKp = this.getKtCheckpointKeyPair();
+      const cpPayload = buildKtCheckpointPayload({
+        sequenceNo: kt.sequenceNo,
+        headEntryHash: kt.entryHash,
+        treeSize,
+        createdAtIso: now.toISOString(),
+      });
+      const cpSig = signMlDsa65(cpPayload, cpKp.secretKey);
+      const signerFp = crypto.createHash('sha384').update(cpKp.publicKey).digest('hex');
+
+      const checkpoint = await tx.keyTransparencyCheckpoint.create({
+        data: {
+          sequenceNo: kt.sequenceNo,
+          headEntryHash: kt.entryHash,
+          treeSize,
+          signerFingerprint: signerFp,
+          checkpointSigB64: bytesToBase64(cpSig),
+          createdAt: now,
+        },
+      });
+
       if (isRotation) {
         await tx.securityMonitorEvent.create({
           data: {
@@ -262,10 +307,24 @@ export class PqcService {
         });
       }
 
-      return { identity, transparencyEntry: kt, isRotation };
+      return { identity, transparencyEntry: kt, checkpoint, isRotation };
     });
 
     return result;
+  }
+
+  async getLatestCheckpoint() {
+    const cp = await this.prisma.keyTransparencyCheckpoint.findFirst({
+      orderBy: { sequenceNo: 'desc' },
+    });
+    const kp = this.getKtCheckpointKeyPair();
+    return {
+      checkpoint: cp,
+      signerPublicKeyB64: bytesToBase64(kp.publicKey),
+      algorithm: 'ML-DSA-65-DETACHED-SIGNATURE',
+      threatModelNote:
+        'Checkpoints detect database tampering or sequence divergence relative to the signer key, but a fully compromised server holding its own signing key can rewrite history unless clients pin/gossip checkpoints.',
+    };
   }
 
   async verifyTransparencyChain() {
@@ -273,7 +332,12 @@ export class PqcService {
       orderBy: { sequenceNo: 'asc' },
     });
     let expectedPrev = GENESIS_HASH;
+    let lastSeq = 0;
     for (const e of entries) {
+      if (e.sequenceNo <= lastSeq) {
+        return { valid: false, brokenAtSequenceNo: e.sequenceNo, reason: 'non-monotonic sequenceNo', checked: entries.length };
+      }
+      lastSeq = e.sequenceNo;
       if (e.prevEntryHash !== expectedPrev) {
         return { valid: false, brokenAtSequenceNo: e.sequenceNo, reason: 'prevEntryHash mismatch', checked: entries.length };
       }
@@ -290,7 +354,41 @@ export class PqcService {
       }
       expectedPrev = e.entryHash;
     }
-    return { valid: true, checked: entries.length, headHash: expectedPrev };
+
+    const latestCheckpoint = await this.prisma.keyTransparencyCheckpoint.findFirst({
+      orderBy: { sequenceNo: 'desc' },
+    });
+    let checkpointValid: boolean | null = null;
+    if (latestCheckpoint) {
+      const kp = this.getKtCheckpointKeyPair();
+      const payload = buildKtCheckpointPayload({
+        sequenceNo: latestCheckpoint.sequenceNo,
+        headEntryHash: latestCheckpoint.headEntryHash,
+        treeSize: latestCheckpoint.treeSize,
+        createdAtIso: latestCheckpoint.createdAt.toISOString(),
+      });
+      checkpointValid =
+        latestCheckpoint.headEntryHash === expectedPrev &&
+        latestCheckpoint.treeSize === entries.length &&
+        verifyMlDsa65(base64ToBytes(latestCheckpoint.checkpointSigB64), payload, kp.publicKey);
+      if (!checkpointValid) {
+        return {
+          valid: false,
+          brokenAtSequenceNo: latestCheckpoint.sequenceNo,
+          reason: 'Signed KeyTransparencyCheckpoint mismatch or invalid ML-DSA-65 checkpoint signature',
+          checked: entries.length,
+          checkpointValid: false,
+        };
+      }
+    }
+
+    return {
+      valid: true,
+      checked: entries.length,
+      headHash: expectedPrev,
+      checkpointValid,
+      latestCheckpointSequenceNo: latestCheckpoint?.sequenceNo ?? null,
+    };
   }
 
   async getDevicePqcKeys(userId: string) {
@@ -318,27 +416,190 @@ export class PqcService {
     securityProfile: 'CLASSICAL_V2' | 'HYBRID_PQ_PREFERRED' | 'HYBRID_PQ_REQUIRED';
     mlsCipherSuite?: string;
   }) {
-    const member = await this.prisma.conversationMember.findUnique({
-      where: { conversationId_userId: { conversationId: params.conversationId, userId: params.userId } },
-    });
-    if (!member) throw new ForbiddenException('Not a member of this conversation.');
+    const PROFILE_RANK: Record<string, number> = {
+      CLASSICAL_V2: 1,
+      HYBRID_PQ_PREFERRED: 2,
+      HYBRID_PQ_REQUIRED: 3,
+    };
 
-    const minSecurityRank = params.securityProfile === 'HYBRID_PQ_REQUIRED' ? 300 : 200;
-    return this.prisma.conversationSecurityPolicy.upsert({
-      where: { conversationId: params.conversationId },
-      update: {
-        securityProfile: params.securityProfile,
-        minSecurityRank,
-        mlsCipherSuite: params.mlsCipherSuite ?? (minSecurityRank >= 300 ? MLS_PQC_CIPHER_SUITE : null),
-        updatedByUserId: params.userId,
-      },
-      create: {
-        conversationId: params.conversationId,
-        securityProfile: params.securityProfile,
-        minSecurityRank,
-        mlsCipherSuite: params.mlsCipherSuite ?? (minSecurityRank >= 300 ? MLS_PQC_CIPHER_SUITE : null),
-        updatedByUserId: params.userId,
-      },
+    if (!PROFILE_RANK[params.securityProfile]) {
+      throw new BadRequestException(`Unsupported securityProfile: ${params.securityProfile}`);
+    }
+    if (params.mlsCipherSuite && params.mlsCipherSuite !== MLS_PQC_CIPHER_SUITE) {
+      throw new BadRequestException(`Unsupported MLS cipher suite: ${params.mlsCipherSuite}`);
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      const convRows = await tx.$queryRaw<Array<{ id: string; type: string }>>`
+        SELECT id, type::text AS type FROM "Conversation" WHERE id = ${params.conversationId} FOR UPDATE
+      `;
+      if (!convRows.length) throw new NotFoundException('Conversation not found.');
+      const conv = convRows[0];
+
+      const member = await tx.conversationMember.findUnique({
+        where: { conversationId_userId: { conversationId: params.conversationId, userId: params.userId } },
+      });
+      if (!member) {
+        await tx.securityMonitorEvent.create({
+          data: {
+            eventType: 'DOWNGRADE_REJECTED',
+            severity: 'HIGH',
+            userId: params.userId,
+            metadata: { conversationId: params.conversationId, reason: 'NON_MEMBER_POLICY_MUTATION' },
+          },
+        });
+        throw new ForbiddenException('Not a member of this conversation.');
+      }
+
+      if (conv.type !== 'DIRECT' && member.role !== MemberRole.OWNER && member.role !== MemberRole.ADMIN) {
+        await tx.securityMonitorEvent.create({
+          data: {
+            eventType: 'DOWNGRADE_REJECTED',
+            severity: 'HIGH',
+            userId: params.userId,
+            metadata: {
+              conversationId: params.conversationId,
+              role: member.role,
+              attemptedProfile: params.securityProfile,
+              reason: 'ORDINARY_MEMBER_POLICY_MUTATION',
+            },
+          },
+        });
+        throw new ForbiddenException('Only conversation owners or administrators can modify group security policy.');
+      }
+
+      const existing = await tx.conversationSecurityPolicy.findUnique({
+        where: { conversationId: params.conversationId },
+      });
+
+      const minSecurityRank = params.securityProfile === 'HYBRID_PQ_REQUIRED' ? 300 : 200;
+      if (existing) {
+        const currentOrder = PROFILE_RANK[existing.securityProfile] ?? 2;
+        const nextOrder = PROFILE_RANK[params.securityProfile];
+        if (
+          existing.securityProfile === 'HYBRID_PQ_REQUIRED' &&
+          params.securityProfile !== 'HYBRID_PQ_REQUIRED'
+        ) {
+          await tx.securityMonitorEvent.create({
+            data: {
+              eventType: 'DOWNGRADE_REJECTED',
+              severity: 'CRITICAL',
+              userId: params.userId,
+              metadata: {
+                conversationId: params.conversationId,
+                currentProfile: existing.securityProfile,
+                attemptedProfile: params.securityProfile,
+                reason: 'IMMUTABLE_HYBRID_PQ_REQUIRED_DOWNGRADE_ATTEMPT',
+              },
+            },
+          });
+          throw new ForbiddenException(
+            'Security policy downgrade rejected: HYBRID_PQ_REQUIRED is immutable once enabled.',
+          );
+        }
+        if (nextOrder < currentOrder || minSecurityRank < existing.minSecurityRank) {
+          await tx.securityMonitorEvent.create({
+            data: {
+              eventType: 'DOWNGRADE_REJECTED',
+              severity: 'HIGH',
+              userId: params.userId,
+              metadata: {
+                conversationId: params.conversationId,
+                currentProfile: existing.securityProfile,
+                attemptedProfile: params.securityProfile,
+                reason: 'POLICY_DOWNGRADE_ATTEMPT',
+              },
+            },
+          });
+          throw new ForbiddenException(
+            `Security policy downgrade rejected: cannot lower from ${existing.securityProfile} to ${params.securityProfile}.`,
+          );
+        }
+      }
+
+      // When enabling HYBRID_PQ_REQUIRED, verify EVERY active member has a valid non-revoked PQC identity
+      if (params.securityProfile === 'HYBRID_PQ_REQUIRED') {
+        const members = await tx.conversationMember.findMany({
+          where: { conversationId: params.conversationId },
+          select: { userId: true },
+        });
+        const memberUserIds = members.map((m) => m.userId);
+        const pqDevices = await tx.devicePqcIdentity.findMany({
+          where: { userId: { in: memberUserIds }, revokedAt: null },
+          select: { userId: true, deviceId: true },
+        });
+        const activeDevices = await tx.device.findMany({
+          where: { id: { in: pqDevices.map((d) => d.deviceId) }, isRevoked: false },
+          select: { userId: true, id: true },
+        });
+        const pqReadyUsers = new Set(activeDevices.map((d) => d.userId));
+        const missingUsers = memberUserIds.filter((uid) => !pqReadyUsers.has(uid));
+        if (missingUsers.length > 0) {
+          throw new ConflictException(
+            `Cannot enforce HYBRID_PQ_REQUIRED: ${missingUsers.length} participant(s) lack an active PQC-capable device. Refusing silent classical fallback.`,
+          );
+        }
+      }
+
+      const nextVersion = (existing?.policyVersion ?? 0) + 1;
+      const lockedAt =
+        params.securityProfile === 'HYBRID_PQ_REQUIRED' ? existing?.lockedAt ?? new Date() : existing?.lockedAt ?? null;
+      const suite =
+        params.mlsCipherSuite ??
+        existing?.mlsCipherSuite ??
+        (minSecurityRank >= 300 ? MLS_PQC_CIPHER_SUITE : null);
+
+      const saved = await tx.conversationSecurityPolicy.upsert({
+        where: { conversationId: params.conversationId },
+        update: {
+          securityProfile: params.securityProfile,
+          minSecurityRank,
+          mlsCipherSuite: suite,
+          policyVersion: nextVersion,
+          lockedAt,
+          updatedByUserId: params.userId,
+        },
+        create: {
+          conversationId: params.conversationId,
+          securityProfile: params.securityProfile,
+          minSecurityRank,
+          mlsCipherSuite: suite,
+          policyVersion: 1,
+          lockedAt,
+          updatedByUserId: params.userId,
+        },
+      });
+
+      await tx.securityMonitorEvent.create({
+        data: {
+          eventType: 'POLICY_UPGRADED',
+          severity: 'INFO',
+          userId: params.userId,
+          metadata: {
+            conversationId: params.conversationId,
+            securityProfile: saved.securityProfile,
+            minSecurityRank: saved.minSecurityRank,
+            policyVersion: saved.policyVersion,
+          },
+        },
+      });
+
+      if (conv.type !== 'DIRECT') {
+        await tx.groupAuditEvent.create({
+          data: {
+            conversationId: params.conversationId,
+            actorId: params.userId,
+            action: 'SECURITY_POLICY_UPDATED',
+            metadata: {
+              securityProfile: saved.securityProfile,
+              minSecurityRank: saved.minSecurityRank,
+              policyVersion: saved.policyVersion,
+            },
+          },
+        });
+      }
+
+      return saved;
     });
   }
 
@@ -378,18 +639,23 @@ export class PqcService {
       throw new BadRequestException('finalTagSha384 must be a valid 96-character hex SHA-384 digest.');
     }
 
+    const normalizedTag = params.finalTagSha384.toLowerCase();
+    const initialStatus = file.uploadState === 'COMMITTED' && file.driveFileId ? 'VERIFIED' : 'CLIENT_REPORTED';
+
     return this.prisma.driveManifestIntegrity.upsert({
       where: { fileRecordId: file.id },
       update: {
         encryptedManifestB64: params.encryptedManifestB64,
         chunkCount: params.chunkCount,
         chunkSizeBytes: params.chunkSizeBytes,
-        finalTagSha384: params.finalTagSha384.toLowerCase(),
+        finalTagSha384: normalizedTag,
+        clientReportedSha384: normalizedTag,
+        driveVerifiedSizeBytes: file.uploadState === 'COMMITTED' ? file.sizeBytes : null,
         encryptionProfile: params.encryptionProfile || 'HYBRID-X25519-MLKEM768+HKDF-SHA384+AES-256-GCM',
         contentVersion: params.contentVersion ?? 1,
-        integrityStatus: 'VERIFIED',
-        verifiedDriveOwner: file.ownerId === params.userId,
-        verifiedAt: new Date(),
+        integrityStatus: initialStatus,
+        verifiedDriveOwner: file.ownerId === params.userId && file.uploadState === 'COMMITTED',
+        verifiedAt: initialStatus === 'VERIFIED' ? new Date() : null,
       },
       create: {
         fileRecordId: file.id,
@@ -397,19 +663,32 @@ export class PqcService {
         encryptedManifestB64: params.encryptedManifestB64,
         chunkCount: params.chunkCount,
         chunkSizeBytes: params.chunkSizeBytes,
-        finalTagSha384: params.finalTagSha384.toLowerCase(),
+        finalTagSha384: normalizedTag,
+        clientReportedSha384: normalizedTag,
+        driveVerifiedSizeBytes: file.uploadState === 'COMMITTED' ? file.sizeBytes : null,
         encryptionProfile: params.encryptionProfile || 'HYBRID-X25519-MLKEM768+HKDF-SHA384+AES-256-GCM',
         contentVersion: params.contentVersion ?? 1,
-        integrityStatus: 'VERIFIED',
-        verifiedDriveOwner: file.ownerId === params.userId,
-        verifiedAt: new Date(),
+        integrityStatus: initialStatus,
+        verifiedDriveOwner: file.ownerId === params.userId && file.uploadState === 'COMMITTED',
+        verifiedAt: initialStatus === 'VERIFIED' ? new Date() : null,
       },
     });
   }
 
   async verifyDriveManifestIntegrity(userId: string, fileRecordId: string, reportedFinalTagSha384: string) {
     const rec = await this.prisma.driveManifestIntegrity.findUnique({ where: { fileRecordId } });
-    if (!rec || rec.ownerId !== userId) throw new NotFoundException('Drive manifest integrity record not found.');
+    if (!rec) throw new NotFoundException('Drive manifest integrity record not found.');
+
+    const file = await this.prisma.driveFileRecord.findUnique({ where: { id: fileRecordId } });
+    if (!file || file.deletedAt) throw new NotFoundException('Drive file not found.');
+    if (rec.ownerId !== userId) {
+      if (!file.conversationId) throw new ForbiddenException('Not authorized to verify this Drive manifest.');
+      const member = await this.prisma.conversationMember.findUnique({
+        where: { conversationId_userId: { conversationId: file.conversationId, userId } },
+      });
+      if (!member) throw new ForbiddenException('Not authorized to verify this Drive manifest.');
+    }
+
     if (rec.finalTagSha384 !== reportedFinalTagSha384.toLowerCase()) {
       await this.prisma.driveManifestIntegrity.update({
         where: { fileRecordId },
@@ -425,7 +704,12 @@ export class PqcService {
     }
     return this.prisma.driveManifestIntegrity.update({
       where: { fileRecordId },
-      data: { integrityStatus: 'VERIFIED', verifiedAt: new Date() },
+      data: {
+        integrityStatus: 'VERIFIED',
+        verifiedDriveOwner: file.uploadState === 'COMMITTED',
+        driveVerifiedSizeBytes: file.uploadState === 'COMMITTED' ? file.sizeBytes : rec.driveVerifiedSizeBytes,
+        verifiedAt: new Date(),
+      },
     });
   }
 
@@ -478,6 +762,8 @@ export class PqcService {
       backupFailures,
       recentEvents,
       ktHead,
+      latestCheckpoint,
+      totalDriveUsage,
     ] = await Promise.all([
       this.prisma.device.count({ where: { isRevoked: false } }),
       this.prisma.device.count({ where: { isRevoked: true } }),
@@ -490,6 +776,11 @@ export class PqcService {
         select: { id: true, eventType: true, severity: true, userId: true, deviceId: true, metadata: true, createdAt: true },
       }),
       this.prisma.keyTransparencyLog.findFirst({ orderBy: { sequenceNo: 'desc' } }),
+      this.prisma.keyTransparencyCheckpoint.findFirst({ orderBy: { sequenceNo: 'desc' } }),
+      this.prisma.driveFileRecord.aggregate({
+        where: { deletedAt: null, storageQuotaCounted: true },
+        _sum: { sizeBytes: true },
+      }),
     ]);
 
     const countByType = (t: string) => recentEvents.filter((e) => e.eventType === t).length;
@@ -500,19 +791,128 @@ export class PqcService {
       pqcRegisteredDevices: pqcDevices,
       failedAuthAttempts: Number(failedLoginUsers._sum.failedLoginAttempts || 0),
       corruptedBackups: backupFailures,
+      storageUsedBytes: Number(totalDriveUsage._sum.sizeBytes || 0),
       eventCountsLast50: {
         keyChanges: countByType('KEY_CHANGED'),
         storageIntegrityFailures: countByType('STORAGE_INTEGRITY_FAILED'),
         oauthFailures: countByType('OAUTH_FAILED'),
         downgradeRejections: countByType('DOWNGRADE_REJECTED'),
         suspiciousLogins: countByType('SUSPICIOUS_LOGIN'),
+        policyUpgrades: countByType('POLICY_UPGRADED'),
+        deviceLinkReplaysRejected: countByType('DEVICE_LINK_REPLAY_REJECTED'),
       },
       keyTransparencyHead: ktHead
         ? { sequenceNo: ktHead.sequenceNo, entryHash: ktHead.entryHash }
+        : null,
+      latestCheckpoint: latestCheckpoint
+        ? {
+            sequenceNo: latestCheckpoint.sequenceNo,
+            treeSize: latestCheckpoint.treeSize,
+            signerFingerprint: latestCheckpoint.signerFingerprint,
+          }
         : null,
       protocolCompatibility: Object.values(CRYPTO_PROFILE_REGISTRY),
       recentEvents,
       privacyGuarantee: 'No message plaintext, private encryption keys, or recovery secrets are stored or exposed in this dashboard.',
     };
+  }
+
+  // --- 6. V2.6 RFC 9420 MLS Group Epoch State Persistence ---
+
+  async commitMlsEpoch(params: {
+    conversationId: string;
+    userId: string;
+    deviceId: string;
+    epoch: number;
+    cipherSuite?: string;
+    commitB64?: string;
+    welcomeB64?: string;
+    groupInfoB64?: string;
+    senderMlsSigB64?: string;
+  }) {
+    if (!Number.isInteger(params.epoch) || params.epoch < 1) {
+      throw new BadRequestException('MLS epoch must be a positive integer.');
+    }
+    const suite = params.cipherSuite || MLS_PQC_CIPHER_SUITE;
+    if (suite !== MLS_PQC_CIPHER_SUITE) {
+      throw new BadRequestException(`Unsupported MLS cipher suite: ${suite}`);
+    }
+    if (!params.commitB64 && !params.welcomeB64 && !params.groupInfoB64) {
+      throw new BadRequestException('MLS epoch record must provide commitB64, welcomeB64, or groupInfoB64.');
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      const convRows = await tx.$queryRaw<Array<{ id: string; groupEpoch: number; type: string }>>`
+        SELECT id, "groupEpoch", type::text AS type FROM "Conversation" WHERE id = ${params.conversationId} FOR UPDATE
+      `;
+      if (!convRows.length) throw new NotFoundException('Conversation not found.');
+      const conv = convRows[0];
+      if (conv.type === 'DIRECT') {
+        throw new BadRequestException('MLS group epoch state applies only to GROUP or COMMUNITY_ANNOUNCEMENT.');
+      }
+
+      const member = await tx.conversationMember.findUnique({
+        where: { conversationId_userId: { conversationId: params.conversationId, userId: params.userId } },
+      });
+      if (!member) throw new ForbiddenException('You are not a member of this group.');
+
+      const senderPqc = await tx.devicePqcIdentity.findFirst({
+        where: { deviceId: params.deviceId, userId: params.userId, revokedAt: null },
+      });
+      if (!senderPqc) {
+        throw new ForbiddenException('Sender device lacks an active non-revoked PQC identity for MLS epoch commit.');
+      }
+
+      const state = await tx.mlsGroupEpochState.upsert({
+        where: {
+          conversationId_epoch_senderDeviceId: {
+            conversationId: params.conversationId,
+            epoch: params.epoch,
+            senderDeviceId: params.deviceId,
+          },
+        },
+        update: {
+          commitB64: params.commitB64 ?? undefined,
+          welcomeB64: params.welcomeB64 ?? undefined,
+          groupInfoB64: params.groupInfoB64 ?? undefined,
+          senderMlsSigB64: params.senderMlsSigB64 ?? undefined,
+        },
+        create: {
+          conversationId: params.conversationId,
+          epoch: params.epoch,
+          senderUserId: params.userId,
+          senderDeviceId: params.deviceId,
+          cipherSuite: suite,
+          commitB64: params.commitB64 ?? null,
+          welcomeB64: params.welcomeB64 ?? null,
+          groupInfoB64: params.groupInfoB64 ?? null,
+          senderMlsSigB64: params.senderMlsSigB64 ?? null,
+        },
+      });
+
+      if (params.epoch > conv.groupEpoch) {
+        await tx.conversation.update({
+          where: { id: params.conversationId },
+          data: { groupEpoch: params.epoch },
+        });
+      }
+
+      return { state, currentGroupEpoch: Math.max(conv.groupEpoch, params.epoch) };
+    });
+  }
+
+  async getMlsEpochStates(conversationId: string, userId: string, sinceEpoch?: number) {
+    const member = await this.prisma.conversationMember.findUnique({
+      where: { conversationId_userId: { conversationId, userId } },
+    });
+    if (!member) throw new ForbiddenException('You are not a member of this group.');
+
+    return this.prisma.mlsGroupEpochState.findMany({
+      where: {
+        conversationId,
+        ...(sinceEpoch !== undefined ? { epoch: { gte: sinceEpoch } } : {}),
+      },
+      orderBy: [{ epoch: 'asc' }, { createdAt: 'asc' }],
+    });
   }
 }

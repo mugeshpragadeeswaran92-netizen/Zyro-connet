@@ -239,4 +239,22 @@ void main() {
       throwsA(isA<ZyroApiException>()),
     );
   });
+
+  test('ZyroNativeCrypto fails closed on HYBRID_PQ_REQUIRED without classical fallback', () {
+    expect(ZyroNativeCrypto.supportsHybridPqc, isFalse);
+    expect(ZyroNativeCrypto.maxSupportedSecurityRank, 200);
+
+    final blockPq = ZyroNativeCrypto.evaluatePolicyCompatibility({
+      'securityProfile': 'HYBRID_PQ_REQUIRED',
+      'minSecurityRank': 300,
+    });
+    expect(blockPq, isNotNull);
+    expect(blockPq, contains('CLASSICAL — NOT ALLOWED'));
+
+    final allowPreferred = ZyroNativeCrypto.evaluatePolicyCompatibility({
+      'securityProfile': 'HYBRID_PQ_PREFERRED',
+      'minSecurityRank': 200,
+    });
+    expect(allowPreferred, isNull);
+  });
 }
