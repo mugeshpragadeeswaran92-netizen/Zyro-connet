@@ -1,7 +1,7 @@
 import { Body, Controller, Get, Param, Post, Put, Query, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { AdminRole } from '@prisma/client';
-import { AuthUserPayload, CurrentUser, JwtAuthGuard, Roles, RolesGuard } from '../common/auth.guards';
+import { AuthUserPayload, CurrentUser, JwtAuthGuard, RequireMfa, Roles, RolesGuard } from '../common/auth.guards';
 import { PqcService } from './pqc.service';
 
 @ApiTags('V2.5 Post-Quantum Security, Key Transparency & Monitoring')
@@ -150,6 +150,7 @@ export class PqcController {
   @Get('admin/security-dashboard')
   @UseGuards(RolesGuard)
   @Roles(AdminRole.SUPER_ADMIN, AdminRole.SECURITY_ADMIN)
+  @RequireMfa()
   getAdminDashboard() {
     return this.pqc.getAdminSecurityDashboard();
   }

@@ -7,23 +7,29 @@ import * as crypto from 'crypto';
  * - NEVER logs access tokens, refresh tokens, or authorization codes.
  */
 
+let warnedDeprecatedDriveSecret = false;
+
 function deriveOAuthEncryptionKey(): Buffer {
-  const dedicated = process.env.OAUTH_TOKEN_ENCRYPTION_KEY?.trim();
-  if (dedicated) {
-    if (/^[0-9a-fA-F]{64}$/.test(dedicated)) return Buffer.from(dedicated, 'hex');
-    return crypto.createHash('sha256').update(dedicated).digest();
+  let rawKey = process.env.OAUTH_TOKEN_ENCRYPTION_KEY?.trim() || '';
+  if (!rawKey) {
+    const deprecated = process.env.ZYRO_DRIVE_TOKEN_SECRET?.trim() || '';
+    if (deprecated) {
+      if (!warnedDeprecatedDriveSecret) {
+        warnedDeprecatedDriveSecret = true;
+        console.warn('DEPRECATION: ZYRO_DRIVE_TOKEN_SECRET is deprecated; set OAUTH_TOKEN_ENCRYPTION_KEY instead.');
+      }
+      rawKey = deprecated;
+    }
   }
-  const mfaKey = process.env.MFA_ENCRYPTION_KEY?.trim();
-  if (mfaKey) {
-    // Domain-separated HKDF-SHA-256 subkey when sharing deployment secret
-    return Buffer.from(
-      crypto.hkdfSync('sha256', Buffer.from(mfaKey, 'utf8'), Buffer.from('zyro-v24-oauth-salt'), Buffer.from('oauth-token-aes256gcm'), 32),
-    );
+  if (rawKey.length >= 32) {
+    if (/^[0-9a-fA-F]{64}$/.test(rawKey)) return Buffer.from(rawKey, 'hex');
+    return crypto.createHash('sha256').update(rawKey).digest();
   }
-  if (process.env.NODE_ENV === 'production') {
-    throw new Error('FATAL: OAUTH_TOKEN_ENCRYPTION_KEY (or MFA_ENCRYPTION_KEY) is required in production.');
-  }
-  throw new Error('OAUTH_TOKEN_ENCRYPTION_KEY or MFA_ENCRYPTION_KEY must be configured to encrypt OAuth tokens.');
+  throw new Error(
+    process.env.NODE_ENV === 'production'
+      ? 'FATAL: OAUTH_TOKEN_ENCRYPTION_KEY (>= 32 chars) is required in production (fallback to MFA_ENCRYPTION_KEY is disabled).'
+      : 'OAUTH_TOKEN_ENCRYPTION_KEY (>= 32 chars) must be configured to encrypt OAuth tokens (fallback to MFA_ENCRYPTION_KEY is disabled).',
+  );
 }
 
 export function encryptSecretAtRest(plaintext: string): string {

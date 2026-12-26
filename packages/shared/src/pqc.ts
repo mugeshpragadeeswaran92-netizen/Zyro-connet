@@ -583,15 +583,33 @@ export function buildKtCheckpointPayload(params: {
 
 export const ZYRO_BINARY_CHUNK_MAGIC = 'ZYROBIN1';
 
-export interface BinaryChunkedManifest {
+export interface BinaryChunkedManifestMeta {
   version: number;
   fileName: string;
   mimeType: string;
-  totalPlaintextBytes: number;
   chunkSizeBytes: number;
+  totalPlaintextBytes: number;
+}
+
+export interface BinaryChunkedManifest extends BinaryChunkedManifestMeta {
   chunkCount: number;
   baseNonceB64: string;
   finalTagSha384: string;
+}
+
+export function computeBinaryManifestMetaHashSha384(meta: BinaryChunkedManifestMeta): Uint8Array {
+  return sha384(
+    utf8(
+      JSON.stringify([
+        'zyro-bin-manifest-meta-v1',
+        meta.version,
+        meta.fileName,
+        meta.mimeType,
+        meta.chunkSizeBytes,
+        meta.totalPlaintextBytes,
+      ]),
+    ),
+  );
 }
 
 export function encryptBinaryChunkFrame(params: {
@@ -615,10 +633,18 @@ export function encryptBinaryChunkFrame(params: {
   return { frameBytes: frame, ctHashSha384: sha384(ct) };
 }
 
-export function computeFinalTagSha384Hex(hashChunks: Uint8Array[], totalChunks: number): string {
-  const finalTagConcat = new Uint8Array(hashChunks.length * 48 + 4);
+export function computeFinalTagSha384Hex(
+  hashChunks: Uint8Array[],
+  totalChunks: number,
+  manifestMeta?: BinaryChunkedManifestMeta,
+): string {
+  const metaHash = manifestMeta ? computeBinaryManifestMetaHashSha384(manifestMeta) : null;
+  const finalTagConcat = new Uint8Array(hashChunks.length * 48 + 4 + (metaHash ? 48 : 0));
   hashChunks.forEach((h, idx) => finalTagConcat.set(h, idx * 48));
   new DataView(finalTagConcat.buffer).setUint32(hashChunks.length * 48, totalChunks, false);
+  if (metaHash) {
+    finalTagConcat.set(metaHash, hashChunks.length * 48 + 4);
+  }
   return bytesToHex(sha384(finalTagConcat));
 }
 
@@ -645,6 +671,14 @@ export function decryptBinaryChunkedFile(
     throw new Error('Corrupt binary chunked manifest length.');
   }
   const manifest = JSON.parse(fromUtf8(binaryPayload.subarray(12, 12 + manifestLen))) as BinaryChunkedManifest;
+  if (
+    !Number.isInteger(manifest.chunkCount) ||
+    manifest.chunkCount < 1 ||
+    !Number.isInteger(manifest.totalPlaintextBytes) ||
+    manifest.totalPlaintextBytes < 0
+  ) {
+    throw new Error('Corrupt binary chunked manifest counts.');
+  }
   const baseNonce8 = base64ToBytes(manifest.baseNonceB64);
   const plainParts: Uint8Array[] = [];
   const hashChunks: Uint8Array[] = [];
@@ -683,7 +717,18 @@ export function decryptBinaryChunkedFile(
   if (offset !== binaryPayload.byteLength) {
     throw new Error('Trailing unexpected bytes after final binary chunk.');
   }
-  const actualFinalTag = computeFinalTagSha384Hex(hashChunks, manifest.chunkCount);
+  if (totalPlainLen !== manifest.totalPlaintextBytes) {
+    throw new Error(
+      `Binary chunked plaintext length mismatch: manifest declares ${manifest.totalPlaintextBytes}, decrypted ${totalPlainLen}.`,
+    );
+  }
+  const actualFinalTag = computeFinalTagSha384Hex(hashChunks, manifest.chunkCount, {
+    version: manifest.version,
+    fileName: manifest.fileName,
+    mimeType: manifest.mimeType,
+    chunkSizeBytes: manifest.chunkSizeBytes,
+    totalPlaintextBytes: manifest.totalPlaintextBytes,
+  });
   if (!constantTimeEqualStrings(actualFinalTag, manifest.finalTagSha384.toLowerCase())) {
     throw new Error('Binary chunked file finalization tag SHA-384 mismatch.');
   }

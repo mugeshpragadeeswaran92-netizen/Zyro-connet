@@ -115,10 +115,29 @@ async function main() {
     encryptionProfile: shared.PQC_ALGORITHM_ID,
     contentVersion: 1,
   };
-  const chunk0 = shared.encryptBinaryChunkFrame(plain, dek, baseNonce, { ...ctx, chunkIndex: 0 });
-  const finalTagSha384 = shared.computeFinalTagSha384Hex([chunk0], 1);
-  const header = shared.buildBinaryChunkedHeader(1, 512 * 1024, finalTagSha384);
-  const cipherBlob = Buffer.concat([header, chunk0]);
+  const chunk0 = shared.encryptBinaryChunkFrame({
+    rawDek: dek,
+    baseNonce8: baseNonce.subarray(0, 8),
+    ctx,
+    index: 0,
+    isFinal: true,
+    plainSlice: plain,
+  });
+  const liveMeta = {
+    version: 1,
+    fileName: 'zyro-v27-live-check.bin.enc',
+    mimeType: 'application/octet-stream',
+    totalPlaintextBytes: plain.byteLength,
+    chunkSizeBytes: 512 * 1024,
+  };
+  const finalTagSha384 = shared.computeFinalTagSha384Hex([chunk0.ctHashSha384], 1, liveMeta);
+  const header = shared.buildBinaryChunkedHeader({
+    ...liveMeta,
+    chunkCount: 1,
+    baseNonceB64: Buffer.from(baseNonce.subarray(0, 8)).toString('base64'),
+    finalTagSha384,
+  });
+  const cipherBlob = Buffer.concat([Buffer.from(header), Buffer.from(chunk0.frameBytes)]);
   const sha256 = crypto.createHash('sha256').update(cipherBlob).digest('hex');
 
   const initRes = await req('/api/drive/uploads/init', {

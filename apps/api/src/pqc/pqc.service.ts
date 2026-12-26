@@ -46,16 +46,26 @@ const FORBIDDEN_RECOVERY_FIELDS = new Set([
 
 @Injectable()
 export class PqcService {
+  private cachedKtSeedHash: string | null = null;
+  private cachedKtKeyPair: ReturnType<typeof generateMlDsa65KeyPair> | null = null;
+
   constructor(private readonly prisma: PrismaService) {}
 
   /**
-   * Derives the Key Transparency checkpoint ML-DSA-65 signing keypair from ZYRO_KT_CHECKPOINT_SEED.
-   * Production startup enforces ZYRO_KT_CHECKPOINT_SEED (>=32 chars, distinct from JWT secrets).
+   * Derives the Key Transparency checkpoint ML-DSA-65 signing keypair from ZYRO_KT_CHECKPOINT_SEED
+   * and caches it in memory keyed by a SHA-256 digest of the seed so KT_LOCK_KEY transactions avoid repeated keygen.
    */
   private getKtCheckpointKeyPair() {
     const seedMaterial = getKtCheckpointSeed();
+    const seedHash = crypto.createHash('sha256').update(seedMaterial, 'utf8').digest('hex');
+    if (this.cachedKtKeyPair && this.cachedKtSeedHash === seedHash) {
+      return this.cachedKtKeyPair;
+    }
     const seed = crypto.createHash('sha256').update(`zyro-kt-checkpoint-mldsa65:${seedMaterial}`, 'utf8').digest();
-    return generateMlDsa65KeyPair(new Uint8Array(seed));
+    const kp = generateMlDsa65KeyPair(new Uint8Array(seed));
+    this.cachedKtKeyPair = kp;
+    this.cachedKtSeedHash = seedHash;
+    return kp;
   }
 
   private computeTransparencyEntryHash(params: {
@@ -677,7 +687,8 @@ export class PqcService {
     }
 
     const normalizedTag = params.finalTagSha384.toLowerCase();
-    const initialStatus = file.uploadState === 'COMMITTED' && file.driveFileId ? 'VERIFIED' : 'CLIENT_REPORTED';
+    // T-07 (AUD-007): Never promote to VERIFIED from client self-reported finalTagSha384 alone.
+    const initialStatus = 'CLIENT_REPORTED';
 
     return this.prisma.driveManifestIntegrity.upsert({
       where: { fileRecordId: file.id },
@@ -687,12 +698,12 @@ export class PqcService {
         chunkSizeBytes: params.chunkSizeBytes,
         finalTagSha384: normalizedTag,
         clientReportedSha384: normalizedTag,
-        driveVerifiedSizeBytes: file.uploadState === 'COMMITTED' ? file.sizeBytes : null,
+        driveVerifiedSizeBytes: null,
         encryptionProfile: params.encryptionProfile || 'HYBRID-X25519-MLKEM768+HKDF-SHA384+AES-256-GCM',
         contentVersion: params.contentVersion ?? 1,
         integrityStatus: initialStatus,
-        verifiedDriveOwner: file.ownerId === params.userId && file.uploadState === 'COMMITTED',
-        verifiedAt: initialStatus === 'VERIFIED' ? new Date() : null,
+        verifiedDriveOwner: false,
+        verifiedAt: null,
       },
       create: {
         fileRecordId: file.id,
@@ -702,12 +713,12 @@ export class PqcService {
         chunkSizeBytes: params.chunkSizeBytes,
         finalTagSha384: normalizedTag,
         clientReportedSha384: normalizedTag,
-        driveVerifiedSizeBytes: file.uploadState === 'COMMITTED' ? file.sizeBytes : null,
+        driveVerifiedSizeBytes: null,
         encryptionProfile: params.encryptionProfile || 'HYBRID-X25519-MLKEM768+HKDF-SHA384+AES-256-GCM',
         contentVersion: params.contentVersion ?? 1,
         integrityStatus: initialStatus,
-        verifiedDriveOwner: file.ownerId === params.userId && file.uploadState === 'COMMITTED',
-        verifiedAt: initialStatus === 'VERIFIED' ? new Date() : null,
+        verifiedDriveOwner: false,
+        verifiedAt: null,
       },
     });
   }
@@ -772,13 +783,18 @@ export class PqcService {
     });
 
     if (isOwner) {
+      const serverDriveVerified =
+        file.uploadState === 'COMMITTED' &&
+        Boolean(file.driveFileId) &&
+        file.uploadedBytes === file.sizeBytes &&
+        Boolean(file.sha256);
       return this.prisma.driveManifestIntegrity.update({
         where: { fileRecordId },
         data: {
-          integrityStatus: 'VERIFIED',
-          verifiedDriveOwner: file.uploadState === 'COMMITTED',
-          driveVerifiedSizeBytes: file.uploadState === 'COMMITTED' ? file.sizeBytes : rec.driveVerifiedSizeBytes,
-          verifiedAt: new Date(),
+          integrityStatus: serverDriveVerified ? 'VERIFIED' : 'CLIENT_REPORTED',
+          verifiedDriveOwner: serverDriveVerified,
+          driveVerifiedSizeBytes: serverDriveVerified ? file.uploadedBytes : null,
+          verifiedAt: serverDriveVerified ? new Date() : null,
         },
       });
     }

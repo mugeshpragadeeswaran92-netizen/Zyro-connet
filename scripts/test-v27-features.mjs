@@ -431,13 +431,16 @@ async function run() {
       isFinal: true,
       plainSlice: rawVoice.subarray(4096),
     });
-    const finalTagSha384 = shared.computeFinalTagSha384Hex([f0.ctHashSha384, f1.ctHashSha384], 2);
-    const hdr = shared.buildBinaryChunkedHeader({
+    const voiceMeta = {
       version: 1,
       fileName: 'voice-note.webm',
       mimeType: 'audio/webm',
       totalPlaintextBytes: rawVoice.byteLength,
       chunkSizeBytes: 4096,
+    };
+    const finalTagSha384 = shared.computeFinalTagSha384Hex([f0.ctHashSha384, f1.ctHashSha384], 2, voiceMeta);
+    const hdr = shared.buildBinaryChunkedHeader({
+      ...voiceMeta,
       chunkCount: 2,
       baseNonceB64: b64(baseNonce8),
       finalTagSha384,

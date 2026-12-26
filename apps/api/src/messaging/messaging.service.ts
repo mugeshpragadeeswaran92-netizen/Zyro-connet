@@ -1066,7 +1066,10 @@ export class MessagingService {
           algorithm,
           keyId: params.keyId ?? null,
           protocol,
-          groupEpoch: isPrivate && conv.type !== ConversationType.DIRECT ? lockedEpoch : null,
+          groupEpoch:
+            isPrivate && (conv.type !== ConversationType.DIRECT || protocol === MLS_PQC_CIPHER_SUITE)
+              ? lockedEpoch
+              : null,
           ciphertext: isEncrypted ? params.ciphertext : null,
           iv: isEncrypted ? params.iv : null,
           keyWrapsJson: isEncrypted ? params.keyWrapsJson : null,

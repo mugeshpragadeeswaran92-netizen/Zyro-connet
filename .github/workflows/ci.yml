@@ -70,7 +70,7 @@ jobs:
           export JWT_REFRESH_SECRET="$(node -e "console.log(require('crypto').randomBytes(32).toString('hex'))")"
           export MFA_ENCRYPTION_KEY="$(node -e "console.log(require('crypto').randomBytes(32).toString('hex'))")"
           export ZYRO_KT_CHECKPOINT_SEED="$(node -e "console.log(require('crypto').randomBytes(32).toString('hex'))")"
-          export ZYRO_DRIVE_TOKEN_SECRET="$(node -e "console.log(require('crypto').randomBytes(32).toString('hex'))")"
+          export OAUTH_TOKEN_ENCRYPTION_KEY="$(node -e "console.log(require('crypto').randomBytes(32).toString('hex'))")"
           export SEED_ADMIN_EMAIL="admin@zyroconnect.local"
           export SEED_ADMIN_PASSWORD="$(node -e "console.log(require('crypto').randomBytes(12).toString('base64url') + '!A9')")"
           pnpm --filter @zyro/api exec ts-node prisma/seed.ts
@@ -89,6 +89,7 @@ jobs:
           node scripts/test-v26-pqc-first.mjs
           node scripts/test-v27-remediation.mjs
           node scripts/test-v27-features.mjs
+          node scripts/test-v271-audit-remediation.mjs
           node scripts/test-e2e-messaging.mjs
 
   flutter-verify:

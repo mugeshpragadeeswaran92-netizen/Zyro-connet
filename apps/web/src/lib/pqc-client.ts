@@ -543,12 +543,13 @@ export async function ensureMlsGroupSession(params: {
   memberKeyPackagesB64: string[];
   trustedPeers?: PeerPqcDevice[];
 }): Promise<{ stateJson: string; epoch: number }> {
+  if (!params.trustedPeers || params.trustedPeers.length === 0) {
+    throw new Error('Cannot establish MLS session: trustedPeers directory is required (fail-closed pinning).');
+  }
   let local = await getSealedMlsGroupState(params.conversationId);
   const serverEpochs = await apiFetch<any[]>(`/pqc/conversations/${params.conversationId}/mls/epochs`);
-  const trustedDirectory = params.trustedPeers
-    ? buildTrustedMlsPeerDirectory(params.myIdentity, params.trustedPeers)
-    : undefined;
-  const requireDirectoryMatch = Boolean(params.trustedPeers && params.trustedPeers.length > 0);
+  const trustedDirectory = buildTrustedMlsPeerDirectory(params.myIdentity, params.trustedPeers);
+  const requireDirectoryMatch = true;
 
   if (!local && serverEpochs.length > 0) {
     // Attempt joining from server Welcome + ratchetTree (groupInfoB64)
@@ -771,14 +772,15 @@ export async function decryptMlsGroupMessageFromApi(params: {
     throw new Error('IDENTITY NOT VERIFIED: MLS ML-DSA-65 sender signature verification failed.');
   }
 
+  if (!params.trustedPeers || params.trustedPeers.length === 0) {
+    throw new Error('Cannot decrypt MLS message: trustedPeers directory is required (fail-closed pinning).');
+  }
   const local = await getSealedMlsGroupState(params.conversationId);
   if (!local) throw new Error('MLS group session state unavailable.');
-  const trustedDirectory = params.trustedPeers
-    ? buildTrustedMlsPeerDirectory(params.myIdentity, params.trustedPeers)
-    : undefined;
+  const trustedDirectory = buildTrustedMlsPeerDirectory(params.myIdentity, params.trustedPeers);
   const res = await processMlsWireMessage(local.stateJson, m.ciphertext, {
     trustedPeers: trustedDirectory,
-    requireDirectoryMatch: Boolean(params.trustedPeers && params.trustedPeers.length > 0),
+    requireDirectoryMatch: true,
   });
   await saveSealedMlsGroupState(params.conversationId, res.newStateJson, res.epoch);
   if (res.kind !== 'applicationMessage' || res.plaintext === undefined) {
@@ -836,13 +838,16 @@ export async function encryptFileChunkedPqc(params: {
   }
 
   const baseNonceB64 = bytesToBase64(baseNonce8);
-  const finalTagSha384 = computeFinalTagSha384Hex(hashChunks, totalChunks);
-  const manifest = {
+  const manifestMeta = {
     version: 1,
     fileName: params.file.name,
     mimeType: params.file.type || 'application/octet-stream',
     totalPlaintextBytes,
     chunkSizeBytes,
+  };
+  const finalTagSha384 = computeFinalTagSha384Hex(hashChunks, totalChunks, manifestMeta);
+  const manifest = {
+    ...manifestMeta,
     chunkCount: totalChunks,
     baseNonceB64,
     finalTagSha384,

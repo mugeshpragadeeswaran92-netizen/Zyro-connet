@@ -64,6 +64,34 @@ describe('Phase 1 Security Config Validation', () => {
     assert.equal(res.valid, true, JSON.stringify(res.errors));
   });
 
+  it('T-05: rejects missing or weak OAUTH_TOKEN_ENCRYPTION_KEY in production when GOOGLE_CLIENT_ID is set', () => {
+    const baseEnv = {
+      NODE_ENV: 'production',
+      JWT_ACCESS_SECRET: crypto.randomBytes(32).toString('hex'),
+      JWT_REFRESH_SECRET: crypto.randomBytes(32).toString('hex'),
+      MFA_ENCRYPTION_KEY: crypto.randomBytes(32).toString('hex'),
+      ZYRO_KT_CHECKPOINT_SEED: crypto.randomBytes(32).toString('hex'),
+      CORS_ORIGINS: 'https://app.zyroconnect.in',
+      DATABASE_URL: 'postgresql://zyro:strongpass@db.internal:5432/zyro',
+      REDIS_URL: 'redis://redis.internal:6379',
+      DEV_ALLOW_TEST_OTP: 'false',
+      GOOGLE_CLIENT_ID: '123456-prod.apps.googleusercontent.com',
+    };
+    const missing = validateSecurityConfig(baseEnv);
+    assert.equal(missing.valid, false);
+    assert.ok(missing.errors.some((e) => e.includes('OAUTH_TOKEN_ENCRYPTION_KEY')));
+
+    const short = validateSecurityConfig({ ...baseEnv, OAUTH_TOKEN_ENCRYPTION_KEY: 'too-short' });
+    assert.equal(short.valid, false);
+    assert.ok(short.errors.some((e) => e.includes('at least 32 characters')));
+
+    const ok = validateSecurityConfig({
+      ...baseEnv,
+      OAUTH_TOKEN_ENCRYPTION_KEY: crypto.randomBytes(32).toString('hex'),
+    });
+    assert.equal(ok.valid, true, JSON.stringify(ok.errors));
+  });
+
   it('enforces explicit CORS allowlist', () => {
     const env = { NODE_ENV: 'production', CORS_ORIGINS: 'https://app.zyro.test, https://admin.zyro.test' };
     assert.deepEqual(getCorsOrigins(env), ['https://app.zyro.test', 'https://admin.zyro.test']);

@@ -29,11 +29,33 @@ android {
         versionName = flutter.versionName
     }
 
+    val releaseKeystorePath = System.getenv("ZYRO_ANDROID_KEYSTORE_PATH")
+    val releaseKeystorePassword = System.getenv("ZYRO_ANDROID_KEYSTORE_PASSWORD")
+    val releaseKeyAlias = System.getenv("ZYRO_ANDROID_KEY_ALIAS")
+    val releaseKeyPassword = System.getenv("ZYRO_ANDROID_KEY_PASSWORD")
+    val hasReleaseSigning = !releaseKeystorePath.isNullOrBlank() &&
+        !releaseKeystorePassword.isNullOrBlank() &&
+        !releaseKeyAlias.isNullOrBlank() &&
+        !releaseKeyPassword.isNullOrBlank()
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(releaseKeystorePath!!)
+                storePassword = releaseKeystorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+            // T-10 (AUD-010): Never sign release builds with debug keys.
+            // Configure ZYRO_ANDROID_KEYSTORE_* env vars for signed release APKs/AABs.
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
 }

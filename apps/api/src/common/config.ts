@@ -107,6 +107,17 @@ export function validateSecurityConfig(env: NodeJS.ProcessEnv = process.env): {
       errors.push('ZYRO_KT_CHECKPOINT_SEED must not use a placeholder or development value.');
     }
 
+    if (env.GOOGLE_CLIENT_ID?.trim()) {
+      const oauthEncKey = (env.OAUTH_TOKEN_ENCRYPTION_KEY || env.ZYRO_DRIVE_TOKEN_SECRET || '').trim();
+      if (!oauthEncKey) {
+        errors.push('OAUTH_TOKEN_ENCRYPTION_KEY is required in production when GOOGLE_CLIENT_ID is enabled.');
+      } else if (oauthEncKey.length < 32) {
+        errors.push('OAUTH_TOKEN_ENCRYPTION_KEY must be at least 32 characters in production.');
+      } else if (isWeakOrPlaceholder(oauthEncKey)) {
+        errors.push('OAUTH_TOKEN_ENCRYPTION_KEY must not use a placeholder or development value.');
+      }
+    }
+
     const origins = getCorsOrigins(env);
     if (origins.length === 0) {
       errors.push('CORS_ORIGINS must specify an explicit origin allowlist in production.');

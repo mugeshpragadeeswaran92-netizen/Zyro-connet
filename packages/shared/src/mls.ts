@@ -95,6 +95,15 @@ function deserializeRatchetTreeSafe(raw: string): any {
   const parsed = JSON.parse(raw, function (this: any, _k: string, v: any) {
     if (v === null && Array.isArray(this)) return undefined;
     if (v && typeof v === 'object') {
+      if (
+        '__zyroU8' in v ||
+        '__zyroMap' in v ||
+        '__zyroSet' in v ||
+        '__zyroBi' in v ||
+        '__zyroUndef' in v
+      ) {
+        throw new Error('Legacy untrusted RatchetTree reviver tags rejected.');
+      }
       const keys = Object.keys(v);
       if (keys.length === 1 && typeof v.b64 === 'string') return base64ToBytes(v.b64);
       if (keys.length === 1 && typeof v.u64 === 'string' && /^\d+$/.test(v.u64)) return BigInt(v.u64);
@@ -115,10 +124,12 @@ function lookupTrustedPeer(
 
 /**
  * Real ZYRO MLS AuthenticationService checking credential identity and pinned ML-DSA-65 signature keys.
+ * T-03 (AUD-003): Fails closed by default (`requireDirectoryMatch = true`) whenever no trusted peer
+ * directory is supplied, preventing silent disabling of peer pinning.
  */
 export function createZyroMlsAuthenticationService(
   trustedPeers?: TrustedMlsPeerDirectory,
-  requireDirectoryMatch = false,
+  requireDirectoryMatch = true,
 ): AuthenticationService {
   const hasDirectory =
     Boolean(trustedPeers) &&
@@ -165,7 +176,7 @@ export function createZyroMlsAuthenticationService(
   };
 }
 
-async function getMlsContext(trustedPeers?: TrustedMlsPeerDirectory, requireDirectoryMatch = false) {
+async function getMlsContext(trustedPeers?: TrustedMlsPeerDirectory, requireDirectoryMatch = true) {
   const cipherSuite = await getCiphersuiteImpl(MLS_PQC_CIPHER_SUITE);
   return {
     cipherSuite,
@@ -287,9 +298,7 @@ export async function joinMlsGroupFromWelcome(params: {
   if (params.ratchetTreeB64) {
     ratchetTree = deserializeRatchetTreeSafe(utf8Dec.decode(base64ToBytes(params.ratchetTreeB64)));
   } else if (params.ratchetTreeJson) {
-    ratchetTree = params.ratchetTreeJson.includes('__zyroU8')
-      ? deserializeMlsJson(params.ratchetTreeJson)
-      : deserializeRatchetTreeSafe(params.ratchetTreeJson);
+    ratchetTree = deserializeRatchetTreeSafe(params.ratchetTreeJson);
   }
   const state = await joinGroup({
     context,

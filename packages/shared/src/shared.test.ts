@@ -31,7 +31,13 @@ import {
   verifyCanonicalMessageAuth,
   wrapMediaDekWithXWing,
   unwrapMediaDekWithXWing,
+  bytesToBase64,
+  encryptBinaryChunkFrame,
+  computeFinalTagSha384Hex,
+  buildBinaryChunkedHeader,
+  decryptBinaryChunkedFile,
   generateMlsKeyBundle,
+  createZyroMlsAuthenticationService,
   createMlsGroupState,
   addMlsMembersAndCommit,
   joinMlsGroupFromWelcome,
@@ -284,20 +290,99 @@ describe('@zyro/shared', () => {
   });
 
   it('roundtrips serialized RFC 9420 MLS X-Wing+ML-DSA-65 group state via @zyro/shared mls wrapper', async () => {
-    const a = await generateMlsKeyBundle('alice-unit');
-    const b = await generateMlsKeyBundle('bob-unit');
-    const grp = await createMlsGroupState('mls-shared-test', a);
-    const add = await addMlsMembersAndCommit(grp.stateJson, [b.publicPackageB64]);
+    const dsaA = generateMlDsa65KeyPair();
+    const dsaB = generateMlDsa65KeyPair();
+    const a = await generateMlsKeyBundle('alice-unit', dsaA);
+    const b = await generateMlsKeyBundle('bob-unit', dsaB);
+    const trustedPeers = {
+      'alice-unit': { deviceId: 'alice-unit', mlDsa65PublicKeyB64: bytesToBase64(dsaA.publicKey) },
+      'bob-unit': { deviceId: 'bob-unit', mlDsa65PublicKeyB64: bytesToBase64(dsaB.publicKey) },
+    };
+    const grp = await createMlsGroupState('mls-shared-test', a, trustedPeers);
+    const add = await addMlsMembersAndCommit(grp.stateJson, [b.publicPackageB64], { trustedPeers });
     assert.equal(add.epoch, 1);
     const joined = await joinMlsGroupFromWelcome({
       welcomeB64: add.welcomeB64!,
-      ratchetTreeJson: add.ratchetTreeJson,
+      ratchetTreeB64: add.ratchetTreeB64,
       memberBundle: b,
+      trustedPeers,
     });
     const enc = await encryptMlsApplicationText(add.newStateJson, 'Hello MLS wrapper');
-    const dec = await processMlsWireMessage(joined.stateJson, enc.wireB64);
+    const dec = await processMlsWireMessage(joined.stateJson, enc.wireB64, { trustedPeers });
     assert.equal(dec.kind, 'applicationMessage');
     assert.equal(dec.plaintext, 'Hello MLS wrapper');
+  });
+
+  it('T-02 & T-03: MLS fails closed without trustedPeers and rejects legacy __zyroU8/__zyroMap reviver tags', async () => {
+    const dsa = generateMlDsa65KeyPair();
+    const enc = new TextEncoder();
+    const batch = [[{ credential: { credentialType: 1, identity: enc.encode('dev-x') } as any, signaturePublicKey: dsa.publicKey }]];
+    const emptyAuth = createZyroMlsAuthenticationService({});
+    assert.equal((await emptyAuth.validateCredentialBatch(batch)).kind, 'error');
+    const omittedAuth = createZyroMlsAuthenticationService();
+    assert.equal((await omittedAuth.validateCredentialBatch(batch)).kind, 'error');
+
+    const dsa2 = generateMlDsa65KeyPair();
+    const bundle = await generateMlsKeyBundle('dev-x', dsa);
+    const peers = {
+      'dev-x': { deviceId: 'dev-x', mlDsa65PublicKeyB64: bytesToBase64(dsa.publicKey) },
+      'dev-y': { deviceId: 'dev-y', mlDsa65PublicKeyB64: bytesToBase64(dsa2.publicKey) },
+    };
+    const b2 = await generateMlsKeyBundle('dev-y', dsa2);
+    const g0 = await createMlsGroupState('reviver-test', bundle, peers);
+    const commit = await addMlsMembersAndCommit(
+      g0.stateJson,
+      [b2.publicPackageB64],
+      { trustedPeers: peers },
+    );
+
+    await assert.rejects(() =>
+      joinMlsGroupFromWelcome({
+        welcomeB64: commit.welcomeB64!,
+        ratchetTreeJson: JSON.stringify([{ __zyroU8: 'AQID', __zyroMap: [['k', 'v']] }]),
+        memberBundle: b2,
+        trustedPeers: peers,
+      }),
+    );
+  });
+
+  it('T-06: ZYROBIN1 binary header binds fileName, mimeType, and totalPlaintextBytes against tampering', () => {
+    const plain = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+    const dek = new Uint8Array(32).fill(11);
+    const baseNonce8 = new Uint8Array(8).fill(7);
+    const ctx = {
+      fileId: 'f-t06',
+      conversationId: 'c-t06',
+      senderDeviceId: 'd-t06',
+      encryptionProfile: PQC_ALGORITHM_ID,
+      contentVersion: 1,
+    };
+    const f0 = encryptBinaryChunkFrame({ rawDek: dek, baseNonce8, ctx, index: 0, isFinal: true, plainSlice: plain });
+    const meta = {
+      version: 1,
+      fileName: 'report.pdf',
+      mimeType: 'application/pdf',
+      chunkSizeBytes: 1024,
+      totalPlaintextBytes: plain.byteLength,
+    };
+    const tag = computeFinalTagSha384Hex([f0.ctHashSha384], 1, meta);
+    const makePayload = (override: Partial<typeof meta>) => {
+      const hdr = buildBinaryChunkedHeader({
+        ...meta,
+        ...override,
+        chunkCount: 1,
+        baseNonceB64: bytesToBase64(baseNonce8),
+        finalTagSha384: tag,
+      });
+      const out = new Uint8Array(hdr.byteLength + f0.frameBytes.byteLength);
+      out.set(hdr, 0);
+      out.set(f0.frameBytes, hdr.byteLength);
+      return out;
+    };
+    assert.deepEqual(decryptBinaryChunkedFile(makePayload({}), dek, ctx).plaintext, plain);
+    assert.throws(() => decryptBinaryChunkedFile(makePayload({ fileName: 'xeport.pdf' }), dek, ctx));
+    assert.throws(() => decryptBinaryChunkedFile(makePayload({ mimeType: 'text/plain' }), dek, ctx));
+    assert.throws(() => decryptBinaryChunkedFile(makePayload({ totalPlaintextBytes: plain.byteLength + 1 }), dek, ctx));
   });
 
   it('detects V2.7 seed-phrase theft, remote-access scams, homoglyph/IDN links, and Bidi obfuscation purely on-device', () => {

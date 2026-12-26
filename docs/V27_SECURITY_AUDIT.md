@@ -48,4 +48,35 @@ Every claim below distinguishes **Implemented & Tested**, **Integrated (Pending 
 | `node scripts/test-v26-pqc-first.mjs` | **9 passed, 0 failed** |
 | `node scripts/test-v27-remediation.mjs` | **5 passed, 0 failed** |
 | `node scripts/test-v27-features.mjs` | **4 passed, 0 failed** |
+| `node scripts/test-v271-audit-remediation.mjs` | **6 passed, 0 failed** |
 | `node scripts/test-e2e-messaging.mjs` | **14 passed, 0 failed** |
+
+---
+
+## 3. V2.7.1 Audit Remediation & Hardening (`feature/v2.7.1-audit-remediation` — Tag `v2.7.1-baseline`)
+
+Scoped remediation derived from the independent v2.7 source-code audit (`T-01` through `T-10`):
+
+| ID | Audit Finding | Fix & Verified Evidence |
+| --- | --- | --- |
+| **T-01 (AUD-001)** | Admin PQC dashboard lacked `@RequireMfa()` | Added `@RequireMfa()` to `GET /api/pqc/admin/security-dashboard` in `apps/api/src/pqc/pqc.controller.ts`. `test-v271-audit-remediation.mjs` confirms valid `SUPER_ADMIN` JWT with `mfaVerified: false` returns `403`, and `mfaVerified: true` returns `200`. |
+| **T-02 (AUD-002)** | Untrusted `__zyroU8` reviver fallback in `joinMlsGroupFromWelcome()` | Removed `ratchetTreeJson.includes('__zyroU8') ? deserializeMlsJson(...)` completely from `packages/shared/src/mls.ts` and rejected `__zyroU8`/`__zyroMap`/`__zyroSet`/`__zyroBi`/`__zyroUndef` inside `deserializeRatchetTreeSafe()`. Verified in `@zyro/shared` unit tests (`14/14`) & `test-v271-audit-remediation.mjs`. |
+| **T-03 (AUD-003)** | Permissive `requireDirectoryMatch = false` default & empty `trustedPeers` | Changed default `requireDirectoryMatch = true` in `createZyroMlsAuthenticationService()` and `getMlsContext()`, and made `ensureMlsGroupSession()` & `decryptMlsGroupMessageFromApi()` in `apps/web/src/lib/pqc-client.ts` fail closed when `trustedPeers` is missing/empty. Confirmed KeyPackage `ML-DSA-65` pinning in `test-v26-pqc-first.mjs` and `shared.test.ts`. |
+| **T-04 (AUD-004)** | Null `groupEpoch` on 2-party MLS `DIRECT` messages | Updated `apps/api/src/messaging/messaging.service.ts` `sendMessage()` to persist `lockedEpoch` whenever `conv.type !== ConversationType.DIRECT \|\| protocol === MLS_PQC_CIPHER_SUITE`. Verified via `test-v271-audit-remediation.mjs` (`POST` & `GET /messages` both return `groupEpoch: 1`). |
+| **T-05 (AUD-005)** | Split Drive token secret names & silent `MFA_ENCRYPTION_KEY` fallback | Standardized on `OAUTH_TOKEN_ENCRYPTION_KEY` across `drive-crypto.util.ts`, `config.ts`, `.env.example`, and `.github/workflows/ci.yml` (explicit deprecation warning if legacy `ZYRO_DRIVE_TOKEN_SECRET` used; eliminated silent `MFA_ENCRYPTION_KEY` fallback; enforced `>= 32`-char secret when `GOOGLE_CLIENT_ID` is set in production). Verified in `apps/api` security tests (`10/10`). |
+| **T-06 (AUD-006)** | Unauthenticated `ZYROBIN1` binary header metadata | Added canonical SHA-384 metadata digest (`computeBinaryManifestMetaHashSha384` covering `version`, `fileName`, `mimeType`, `chunkSizeBytes`, `totalPlaintextBytes`) into `computeFinalTagSha384Hex` and asserted exact `totalPlaintextBytes` in `decryptBinaryChunkedFile()`. Verified tampered header fields throw in `@zyro/shared` & `test-v271-audit-remediation.mjs`. |
+| **T-07 (AUD-007)** | Premature `VERIFIED` status from self-reported manifest | Updated `recordDriveManifestIntegrity()` in `apps/api/src/pqc/pqc.service.ts` to always store `CLIENT_REPORTED` initially (`verifiedAt = null`) and promote to `VERIFIED` only upon explicit owner verification backed by committed server-verified Drive metadata (`uploadedBytes === sizeBytes && driveFileId && sha256`). |
+| **T-08 (AUD-009)** | Repeated KT checkpoint keygen under advisory lock | Cached derived `ML-DSA-65` keypair in memory in `PqcService.getKtCheckpointKeyPair()` keyed by SHA-256 of `ZYRO_KT_CHECKPOINT_SEED`. |
+| **T-09 (AUD-008)** | `'unsafe-eval'` in Next.js production CSP | Restricted `'unsafe-eval'` to non-production builds in `next.config.js` and added per-request nonce `middleware.ts` + dynamic `headers()` propagation in `layout.tsx` across both `apps/web` and `apps/admin`. Verified live HTTP CSP headers (`script-src 'self' 'nonce-...' 'strict-dynamic'`, zero `'unsafe-eval'`) and Next.js `<script nonce="...">` injection. |
+| **T-10 (AUD-010)** | Debug keystore signing on Android `release` build | Replaced `signingConfigs.getByName("debug")` in `apps/mobile/android/app/build.gradle.kts` with optional env-var release keystore configuration (`ZYRO_ANDROID_KEYSTORE_*`), never falling back to debug keys. *(Native APK compilation remains blocked offline by Maven 429.)* |
+
+### Latest V2.7.1 Verification Summary
+- `@zyro/shared` build & unit tests: **14 passed, 0 failed**
+- `@zyro/api` build & unit tests: **10 passed, 0 failed**
+- `@zyro/web` production build + live `next start` CSP check: **Exit 0** (`ƒ Middleware 34.4 kB`, First Load JS `/`: `259 kB`, `'nonce-...' 'strict-dynamic'`)
+- `@zyro/admin` production build + live `next start` CSP check: **Exit 0** (`ƒ Middleware 34.1 kB`, First Load JS `/`: `109 kB`, `'nonce-...' 'strict-dynamic'`)
+- Clean PostgreSQL `prisma migrate deploy` (`zyro_clean_v271_test`): **6/6 migrations applied cleanly**
+- Flutter (`flutter analyze --no-pub --no-fatal-infos && flutter test --no-pub`): **13 passed, 0 failed** (`0` errors/warnings; 2 deprecation `info`s)
+- Live API suites: **97/97 passed, 0 failed** (`test-phase1-security` 17/17, `test-v2-suite` 9/9, `test-v21-remediation` 5/5, `test-v22-crypto-concurrency` 5/5, `test-v23-interop-and-reliability` 3/3, `test-v24-hybrid-storage` 8/8, `test-v25-mls-pqc` 6/6, `test-v25-pqc-security` 6/6, `test-v26-pqc-first` 9/9, `test-v27-remediation` 5/5, `test-v27-features` 4/4, `test-v271-audit-remediation` 6/6, `test-e2e-messaging` 14/14).
+- `pnpm audit --prod`: **4 advisories (2 high, 2 moderate)** — all 4 (`1117015`, `1124252`, `1130709`, `1139510`) are transitive in `next > postcss` (Next.js build toolchain only; zero runtime `@zyro/api` or `@zyro/shared` advisories).
+

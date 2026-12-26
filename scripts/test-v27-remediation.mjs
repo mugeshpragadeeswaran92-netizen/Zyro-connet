@@ -156,13 +156,16 @@ async function run() {
     };
     const f0 = shared.encryptBinaryChunkFrame({ rawDek: dek, baseNonce8, ctx: chunkCtx, index: 0, isFinal: false, plainSlice: plainBytes.subarray(0, 32768) });
     const f1 = shared.encryptBinaryChunkFrame({ rawDek: dek, baseNonce8, ctx: chunkCtx, index: 1, isFinal: true, plainSlice: plainBytes.subarray(32768) });
-    const finalTagSha384 = shared.computeFinalTagSha384Hex([f0.ctHashSha384, f1.ctHashSha384], 2);
-    const hdr = shared.buildBinaryChunkedHeader({
+    const meta = {
       version: 1,
       fileName: 'large.bin',
       mimeType: 'application/octet-stream',
       totalPlaintextBytes: plainBytes.byteLength,
       chunkSizeBytes: 32768,
+    };
+    const finalTagSha384 = shared.computeFinalTagSha384Hex([f0.ctHashSha384, f1.ctHashSha384], 2, meta);
+    const hdr = shared.buildBinaryChunkedHeader({
+      ...meta,
       chunkCount: 2,
       baseNonceB64: b64(baseNonce8),
       finalTagSha384,

@@ -83,7 +83,7 @@ async function registerPqcIdentity(userSession, profile = 'HYBRID_PQ_REQUIRED') 
   const xwing = shared.generateXWingKeyPair();
   const mlKem = shared.generateMlKem768KeyPair();
   const mlDsa = shared.generateMlDsa65KeyPair();
-  const mlsBundle = await shared.generateMlsKeyBundle(userSession.deviceId);
+  const mlsBundle = await shared.generateMlsKeyBundle(userSession.deviceId, mlDsa);
   const fp = shared.computeHybridFingerprintHex({
     xwingPublicKey: xwing.publicKey,
     mlKem768PublicKey: mlKem.publicKey,
@@ -430,11 +430,16 @@ async function run() {
 
     // 5. Real RFC 9420 MLS 3-Party Group Messaging + Member Removal + Persistence Check
     await check('5. 3-party MLS group persists epochs to API, sends/decrypts MLS messages, rejects replay & excludes removed Charlie', async () => {
-      const aInit = await shared.createMlsGroupState(groupId, pqA.mlsBundle);
+      const mlsPeers = {
+        [alice.deviceId]: { deviceId: alice.deviceId, mlDsa65PublicKeyB64: b64(pqA.mlDsa.publicKey) },
+        [bob.deviceId]: { deviceId: bob.deviceId, mlDsa65PublicKeyB64: b64(pqB.mlDsa.publicKey) },
+        [charlie.deviceId]: { deviceId: charlie.deviceId, mlDsa65PublicKeyB64: b64(pqC.mlDsa.publicKey) },
+      };
+      const aInit = await shared.createMlsGroupState(groupId, pqA.mlsBundle, mlsPeers);
       const addRes = await shared.addMlsMembersAndCommit(aInit.stateJson, [
         pqB.mlsBundle.publicPackageB64,
         pqC.mlsBundle.publicPackageB64,
-      ]);
+      ], { trustedPeers: mlsPeers });
       // Persist MLS Welcome + RatchetTree on server (with ML-DSA-65 commit signature)
       const mlsEpochHash = crypto
         .createHash('sha384')
@@ -462,8 +467,8 @@ async function run() {
       // Bob & Charlie fetch server epoch state & join
       const epochs = (await req(`/api/pqc/conversations/${groupId}/mls/epochs`, { headers: authB })).body;
       assert.ok(epochs.length >= 1);
-      let bobState = (await shared.joinMlsGroupFromWelcome({ welcomeB64: epochs[0].welcomeB64, ratchetTreeB64: epochs[0].groupInfoB64, memberBundle: pqB.mlsBundle })).stateJson;
-      const charlieState = (await shared.joinMlsGroupFromWelcome({ welcomeB64: epochs[0].welcomeB64, ratchetTreeB64: epochs[0].groupInfoB64, memberBundle: pqC.mlsBundle })).stateJson;
+      let bobState = (await shared.joinMlsGroupFromWelcome({ welcomeB64: epochs[0].welcomeB64, ratchetTreeB64: epochs[0].groupInfoB64, memberBundle: pqB.mlsBundle, trustedPeers: mlsPeers })).stateJson;
+      const charlieState = (await shared.joinMlsGroupFromWelcome({ welcomeB64: epochs[0].welcomeB64, ratchetTreeB64: epochs[0].groupInfoB64, memberBundle: pqC.mlsBundle, trustedPeers: mlsPeers })).stateJson;
 
       let aliceState = addRes.newStateJson;
       const mlsCid = crypto.randomUUID();
@@ -510,12 +515,12 @@ async function run() {
       // Bob retrieves & decrypts
       const fetched = (await req(`/api/conversations/${groupId}/messages`, { headers: authB })).body.find((x) => x.clientMessageId === mlsCid);
       assert.equal(fetched.protocol, shared.MLS_PQC_CIPHER_SUITE);
-      const decBob = await shared.processMlsWireMessage(bobState, fetched.ciphertext);
+      const decBob = await shared.processMlsWireMessage(bobState, fetched.ciphertext, { trustedPeers: mlsPeers });
       assert.equal(decBob.plaintext, 'MLS epoch 1 hello team!');
       bobState = decBob.newStateJson;
 
       // Replay rejected by MLS state
-      await assert.rejects(() => shared.processMlsWireMessage(bobState, fetched.ciphertext));
+      await assert.rejects(() => shared.processMlsWireMessage(bobState, fetched.ciphertext, { trustedPeers: mlsPeers }));
 
       // Remove Charlie from group (server + MLS commit) -> Charlie cannot decrypt epoch 2 or downgrade policy!
       await req(`/api/conversations/${groupId}/members/${charlie.user.id}`, { method: 'DELETE', headers: authA });
@@ -526,15 +531,15 @@ async function run() {
       });
       assert.equal(formerPol.status, 403);
 
-      const remCommit = await shared.removeMlsMemberAndCommit(aliceState, 2);
+      const remCommit = await shared.removeMlsMemberAndCommit(aliceState, 2, { trustedPeers: mlsPeers });
       aliceState = remCommit.newStateJson;
-      const bobAdvance = await shared.processMlsWireMessage(bobState, remCommit.commitB64);
+      const bobAdvance = await shared.processMlsWireMessage(bobState, remCommit.commitB64, { trustedPeers: mlsPeers });
       bobState = bobAdvance.newStateJson;
 
       const ep2Msg = await shared.encryptMlsApplicationText(aliceState, 'Post-removal epoch 2 confidential!');
-      const bobEp2 = await shared.processMlsWireMessage(bobState, ep2Msg.wireB64);
+      const bobEp2 = await shared.processMlsWireMessage(bobState, ep2Msg.wireB64, { trustedPeers: mlsPeers });
       assert.equal(bobEp2.plaintext, 'Post-removal epoch 2 confidential!');
-      await assert.rejects(() => shared.processMlsWireMessage(charlieState, ep2Msg.wireB64));
+      await assert.rejects(() => shared.processMlsWireMessage(charlieState, ep2Msg.wireB64, { trustedPeers: mlsPeers }));
     });
 
     // 6. Zero-Knowledge Drive Verification, Chunked Tamper Rejection & X-Wing Wrapping

@@ -1,5 +1,21 @@
 # Changelog — ZYRO Connect
 
+## v2.7.1 (2026-12-26 — branch `feature/v2.7.1-audit-remediation`)
+- **P0 Security Fixes (T-01 .. T-03)**:
+  - **T-01 (AUD-001)**: Added `@RequireMfa()` to `GET /api/pqc/admin/security-dashboard` in `apps/api/src/pqc/pqc.controller.ts` so `mfaVerified: false` admin JWTs fail with `403`.
+  - **T-02 (AUD-002)**: Removed legacy `__zyroU8` `deserializeMlsJson` fallback from `joinMlsGroupFromWelcome()` and rejected legacy `__zyro*` reviver tags inside `deserializeRatchetTreeSafe()` in `packages/shared/src/mls.ts`.
+  - **T-03 (AUD-003)**: Defaulted `requireDirectoryMatch = true` in `createZyroMlsAuthenticationService()` and `getMlsContext()`, and made `ensureMlsGroupSession()` and `decryptMlsGroupMessageFromApi()` in `apps/web/src/lib/pqc-client.ts` fail closed when `trustedPeers` is omitted/empty.
+- **P1 Integrity & Config Fixes (T-04 .. T-07)**:
+  - **T-04 (AUD-004)**: Persisted `lockedEpoch` as `groupEpoch` on 2-party `MLS_PQC_CIPHER_SUITE` `DIRECT` messages in `apps/api/src/messaging/messaging.service.ts`.
+  - **T-05 (AUD-005)**: Standardized Drive OAuth secret on `OAUTH_TOKEN_ENCRYPTION_KEY` across `drive-crypto.util.ts`, `config.ts`, `.env.example`, and `.github/workflows/ci.yml`; removed silent `MFA_ENCRYPTION_KEY` fallback and enforced production validation when `GOOGLE_CLIENT_ID` is set.
+  - **T-06 (AUD-006)**: Bound canonical `BinaryChunkedManifestMeta` SHA-384 digest into `computeFinalTagSha384Hex` and asserted exact `totalPlaintextBytes` in `decryptBinaryChunkedFile()` (`packages/shared/src/pqc.ts`, `pqc-client.ts`).
+  - **T-07 (AUD-007)**: Fixed premature `'VERIFIED'` status in `recordDriveManifestIntegrity()` (`apps/api/src/pqc/pqc.service.ts`) so client submissions remain `'CLIENT_REPORTED'` until explicit verification backed by server-verified committed Drive metadata.
+- **P2 Hardening (T-08 .. T-10)**:
+  - **T-08 (AUD-009)**: Cached derived `ML-DSA-65` KT checkpoint keypair in memory in `PqcService.getKtCheckpointKeyPair()` keyed by seed SHA-256.
+  - **T-09 (AUD-008)**: Removed `'unsafe-eval'` from production CSP and added per-request nonce `middleware.ts` + dynamic `headers()` in `apps/web` and `apps/admin`.
+  - **T-10 (AUD-010)**: Replaced debug keystore fallback on Android `release` builds with env-var keystore configuration in `apps/mobile/android/app/build.gradle.kts`.
+- **Verification**: Added `scripts/test-v271-audit-remediation.mjs` (`6/6`), new unit tests in `shared.test.ts` (`14/14`) & `security.test.ts` (`10/10`), and re-verified all 13 live API suites (`97/97`), clean DB migrations (`6/6`), Flutter (`13/13`), and `pnpm audit --prod` (4 build-time `next > postcss` advisories triaged).
+
 ## v2.7 (2026-12-26 — branch `feature/v2.7-remediation-and-completion`)
 - **Part 1 V2.6 Security Audit Remediation (`packages/shared/src/{pqc,mls}.ts`, `apps/web/src/lib/pqc-client.ts`, `apps/api/src/{common/config.ts,pqc/pqc.service.ts}`)**:
   - Enforced mandatory non-empty constant-time AAD and `PQC_ALGORITHM_ID` validation before X-Wing decapsulation in `unwrapMediaDekWithXWing`, `envelopeVersion` checking in `decryptHybridEnvelope`, exact key-length check in `decapsulateXWing`, constant-time SHA-384 final tag checks in `decryptChunkedFile`, 32 KiB sliced `bytesToBase64`, and compact `ZYROBIN1` binary chunk framing via `File.slice()` streaming.

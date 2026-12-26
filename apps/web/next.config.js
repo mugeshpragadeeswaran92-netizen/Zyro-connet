@@ -1,10 +1,11 @@
 /** @type {import('next').NextConfig} */
 const apiOrigin = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000';
 const wsOrigin = (process.env.NEXT_PUBLIC_WS_URL || apiOrigin).replace(/^http/, 'ws');
+const isProd = process.env.NODE_ENV === 'production';
 
 const csp = [
   "default-src 'self'",
-  "script-src 'self' 'unsafe-inline' 'unsafe-eval'",
+  `script-src 'self' 'unsafe-inline'${isProd ? '' : " 'unsafe-eval'"}`,
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob: https:",
   "media-src 'self' blob:",
