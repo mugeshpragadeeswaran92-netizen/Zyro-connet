@@ -1,4 +1,4 @@
-name: ZYRO Connect V2.6 CI
+name: ZYRO Connect V2.7 CI
 
 on:
   push:
@@ -69,6 +69,7 @@ jobs:
           export JWT_ACCESS_SECRET="$(node -e "console.log(require('crypto').randomBytes(32).toString('hex'))")"
           export JWT_REFRESH_SECRET="$(node -e "console.log(require('crypto').randomBytes(32).toString('hex'))")"
           export MFA_ENCRYPTION_KEY="$(node -e "console.log(require('crypto').randomBytes(32).toString('hex'))")"
+          export ZYRO_KT_CHECKPOINT_SEED="$(node -e "console.log(require('crypto').randomBytes(32).toString('hex'))")"
           export ZYRO_DRIVE_TOKEN_SECRET="$(node -e "console.log(require('crypto').randomBytes(32).toString('hex'))")"
           export SEED_ADMIN_EMAIL="admin@zyroconnect.local"
           export SEED_ADMIN_PASSWORD="$(node -e "console.log(require('crypto').randomBytes(12).toString('base64url') + '!A9')")"
@@ -86,6 +87,8 @@ jobs:
           node scripts/test-v25-mls-pqc.mjs
           node scripts/test-v25-pqc-security.mjs
           node scripts/test-v26-pqc-first.mjs
+          node scripts/test-v27-remediation.mjs
+          node scripts/test-v27-features.mjs
           node scripts/test-e2e-messaging.mjs
 
   flutter-verify:

@@ -299,4 +299,28 @@ describe('@zyro/shared', () => {
     assert.equal(dec.kind, 'applicationMessage');
     assert.equal(dec.plaintext, 'Hello MLS wrapper');
   });
+
+  it('detects V2.7 seed-phrase theft, remote-access scams, homoglyph/IDN links, and Bidi obfuscation purely on-device', () => {
+    const seedScam = analyzeMessageForScam('Please enter your 12-word recovery phrase to restore wallet sync');
+    assert.equal(seedScam.level, 'HIGH_RISK');
+    assert.equal(seedScam.analyzedOnDevice, true);
+    assert.equal(seedScam.externalTransmission, false);
+    assert.ok(seedScam.findings.some((f) => f.code === 'SEED_PHRASE_THEFT'));
+
+    const remoteScam = analyzeMessageForScam('Install AnyDesk support code now for your bank KYC refund');
+    assert.equal(remoteScam.level, 'HIGH_RISK');
+    assert.ok(remoteScam.findings.some((f) => f.code === 'REMOTE_ACCESS_SCAM'));
+
+    const idnScam = analyzeMessageForScam('Claim here https://xn--80ak6aa92e.com/verify');
+    assert.equal(idnScam.level, 'HIGH_RISK');
+    assert.ok(idnScam.findings.some((f) => f.code === 'HOMOGLYPH_IDN'));
+
+    const cyrillicScam = analyzeMessageForScam('Login https://\u0440aytm.com/login');
+    assert.equal(cyrillicScam.level, 'HIGH_RISK');
+    assert.ok(cyrillicScam.findings.some((f) => f.code === 'HOMOGLYPH_IDN'));
+
+    const bidiScam = analyzeMessageForScam('Download https://example.com/report\u202e.exe');
+    assert.ok(bidiScam.findings.some((f) => f.code === 'BIDI_OBFUSCATION'));
+    assert.ok(bidiScam.findings.some((f) => f.code === 'RISKY_ATTACHMENT'));
+  });
 });

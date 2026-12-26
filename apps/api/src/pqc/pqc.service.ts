@@ -20,10 +20,17 @@ import {
   verifyMlDsa65,
 } from '@zyro/shared';
 import { PrismaService } from '../common/prisma.service';
+import { getKtCheckpointSeed } from '../common/config';
 import { verifyEcdsaP256Proof } from '../common/crypto-identity';
 
 const GENESIS_HASH = '0'.repeat(96); // SHA-384 genesis hash
 const KT_LOCK_KEY = 928471029; // PostgreSQL transaction advisory lock key for serializing Key Transparency appends
+
+const PROFILE_RANK: Record<string, number> = {
+  CLASSICAL_V2: 1,
+  HYBRID_PQ_PREFERRED: 2,
+  HYBRID_PQ_REQUIRED: 3,
+};
 
 const FORBIDDEN_RECOVERY_FIELDS = new Set([
   'recoverysecret',
@@ -42,15 +49,11 @@ export class PqcService {
   constructor(private readonly prisma: PrismaService) {}
 
   /**
-   * Derives the Key Transparency checkpoint ML-DSA-65 signing keypair from server-configured secret material.
-   * HONEST THREAT MODEL: Protects checkpoint integrity against external tampering or database row drift,
-   * while a compromise of BOTH server secret AND database still requires client-side checkpoint pinning.
+   * Derives the Key Transparency checkpoint ML-DSA-65 signing keypair from ZYRO_KT_CHECKPOINT_SEED.
+   * Production startup enforces ZYRO_KT_CHECKPOINT_SEED (>=32 chars, distinct from JWT secrets).
    */
   private getKtCheckpointKeyPair() {
-    const seedMaterial =
-      process.env.ZYRO_KT_CHECKPOINT_SEED ||
-      process.env.JWT_ACCESS_SECRET ||
-      'zyro-dev-kt-checkpoint-seed-do-not-use-in-prod';
+    const seedMaterial = getKtCheckpointSeed();
     const seed = crypto.createHash('sha256').update(`zyro-kt-checkpoint-mldsa65:${seedMaterial}`, 'utf8').digest();
     return generateMlDsa65KeyPair(new Uint8Array(seed));
   }
@@ -135,6 +138,10 @@ export class PqcService {
     rotationSigFromPrevMlDsaB64?: string;
     securityProfile?: 'CLASSICAL_V2' | 'HYBRID_PQ_PREFERRED' | 'HYBRID_PQ_REQUIRED';
   }) {
+    if (params.securityProfile && !PROFILE_RANK[params.securityProfile]) {
+      throw new BadRequestException(`Unsupported securityProfile: ${params.securityProfile}`);
+    }
+
     const device = await this.prisma.device.findFirst({
       where: { id: params.deviceId, userId: params.userId, isRevoked: false },
     });
@@ -176,17 +183,47 @@ export class PqcService {
       throw new BadRequestException('Invalid ML-DSA-65 self-signature on PQC device identity registration.');
     }
 
-    // Optional legacy ECDSA P-256 migration signature binding from existing v2.4 signing key
-    if (device.signingKeyPub && params.ecdsaMigrationSigB64) {
+    const existing = await this.prisma.devicePqcIdentity.findUnique({
+      where: { deviceId: params.deviceId },
+    });
+
+    // V2.7: Enforce MANDATORY legacy ECDSA P-256 migration signature whenever a signingKeyPub device enrolls in PQC for the first time
+    if (device.signingKeyPub && (!existing || params.ecdsaMigrationSigB64)) {
+      if (!params.ecdsaMigrationSigB64) {
+        await this.logSecurityEvent({
+          eventType: 'AUTH_FAILED',
+          severity: 'HIGH',
+          userId: params.userId,
+          deviceId: params.deviceId,
+          metadata: { reason: 'MISSING_MANDATORY_LEGACY_ECDSA_MIGRATION_PROOF' },
+        });
+        throw new BadRequestException(
+          'Legacy device migration proof (ecdsaMigrationSigB64) is mandatory when registering PQC keys on a signing-key-bound device.',
+        );
+      }
       const migMsg = `zyro-pqc-migrate:${params.deviceId}:${hybridFingerprint}`;
       if (!verifyEcdsaP256Proof(device.signingKeyPub, migMsg, params.ecdsaMigrationSigB64)) {
         throw new BadRequestException('Invalid legacy ECDSA P-256 migration signature.');
       }
     }
 
-    const existing = await this.prisma.devicePqcIdentity.findUnique({
-      where: { deviceId: params.deviceId },
-    });
+    // V2.7: Prevent device-level securityProfile downgrade
+    if (existing && params.securityProfile) {
+      const prevRank = PROFILE_RANK[existing.securityProfile] ?? 2;
+      const nextRank = PROFILE_RANK[params.securityProfile];
+      if (nextRank < prevRank) {
+        await this.logSecurityEvent({
+          eventType: 'DOWNGRADE_REJECTED',
+          severity: 'HIGH',
+          userId: params.userId,
+          deviceId: params.deviceId,
+          metadata: { currentProfile: existing.securityProfile, attemptedProfile: params.securityProfile, reason: 'DEVICE_PROFILE_DOWNGRADE' },
+        });
+        throw new ForbiddenException(
+          `Device security profile downgrade rejected: cannot lower from ${existing.securityProfile} to ${params.securityProfile}.`,
+        );
+      }
+    }
 
     // NEVER allow silent key substitution on an already-registered PQ device!
     const isRotation = Boolean(existing && existing.hybridFingerprint !== hybridFingerprint);
@@ -689,28 +726,63 @@ export class PqcService {
       if (!member) throw new ForbiddenException('Not authorized to verify this Drive manifest.');
     }
 
-    if (rec.finalTagSha384 !== reportedFinalTagSha384.toLowerCase()) {
-      await this.prisma.driveManifestIntegrity.update({
-        where: { fileRecordId },
-        data: { integrityStatus: 'TAMPERED' },
+    const normalizedReported = reportedFinalTagSha384.toLowerCase();
+    const isOwner = rec.ownerId === userId;
+
+    if (rec.finalTagSha384 !== normalizedReported) {
+      // V2.7 DoS Fix: record mismatch per reporter so a malicious group member cannot flip global integrityStatus for everyone!
+      await this.prisma.driveManifestVerificationReport.upsert({
+        where: { fileRecordId_reporterUserId: { fileRecordId, reporterUserId: userId } },
+        update: { reportedFinalTagSha384: normalizedReported, status: 'MISMATCH' },
+        create: {
+          fileRecordId,
+          reporterUserId: userId,
+          reportedFinalTagSha384: normalizedReported,
+          status: 'MISMATCH',
+        },
       });
+      if (isOwner) {
+        await this.prisma.driveManifestIntegrity.update({
+          where: { fileRecordId },
+          data: { integrityStatus: 'TAMPERED' },
+        });
+      }
       await this.logSecurityEvent({
         eventType: 'STORAGE_INTEGRITY_FAILED',
-        severity: 'CRITICAL',
+        severity: isOwner ? 'CRITICAL' : 'HIGH',
         userId,
-        metadata: { fileRecordId },
+        metadata: { fileRecordId, isOwner, reason: 'CLIENT_REPORTED_TAG_MISMATCH' },
       });
-      throw new BadRequestException('Drive manifest integrity FAILED: SHA-384 finalization tag mismatch (marked TAMPERED).');
+      throw new BadRequestException(
+        isOwner
+          ? 'Drive manifest integrity FAILED: owner SHA-384 finalization tag mismatch (marked TAMPERED).'
+          : 'Drive manifest integrity mismatch recorded for your client session (global status preserved for other participants).',
+      );
     }
-    return this.prisma.driveManifestIntegrity.update({
-      where: { fileRecordId },
-      data: {
-        integrityStatus: 'VERIFIED',
-        verifiedDriveOwner: file.uploadState === 'COMMITTED',
-        driveVerifiedSizeBytes: file.uploadState === 'COMMITTED' ? file.sizeBytes : rec.driveVerifiedSizeBytes,
-        verifiedAt: new Date(),
+
+    await this.prisma.driveManifestVerificationReport.upsert({
+      where: { fileRecordId_reporterUserId: { fileRecordId, reporterUserId: userId } },
+      update: { reportedFinalTagSha384: normalizedReported, status: 'VERIFIED' },
+      create: {
+        fileRecordId,
+        reporterUserId: userId,
+        reportedFinalTagSha384: normalizedReported,
+        status: 'VERIFIED',
       },
     });
+
+    if (isOwner) {
+      return this.prisma.driveManifestIntegrity.update({
+        where: { fileRecordId },
+        data: {
+          integrityStatus: 'VERIFIED',
+          verifiedDriveOwner: file.uploadState === 'COMMITTED',
+          driveVerifiedSizeBytes: file.uploadState === 'COMMITTED' ? file.sizeBytes : rec.driveVerifiedSizeBytes,
+          verifiedAt: new Date(),
+        },
+      });
+    }
+    return { ...rec, reporterStatus: 'VERIFIED' };
   }
 
   // --- 4. Client-Encrypted Recovery Metadata (Server NEVER receives recovery secret) ---
@@ -829,6 +901,7 @@ export class PqcService {
     welcomeB64?: string;
     groupInfoB64?: string;
     senderMlsSigB64?: string;
+    actionType?: 'ADD' | 'REMOVE' | 'UPDATE';
   }) {
     if (!Number.isInteger(params.epoch) || params.epoch < 1) {
       throw new BadRequestException('MLS epoch must be a positive integer.');
@@ -840,6 +913,16 @@ export class PqcService {
     if (!params.commitB64 && !params.welcomeB64 && !params.groupInfoB64) {
       throw new BadRequestException('MLS epoch record must provide commitB64, welcomeB64, or groupInfoB64.');
     }
+    if (!params.senderMlsSigB64) {
+      await this.logSecurityEvent({
+        eventType: 'AUTH_FAILED',
+        severity: 'HIGH',
+        userId: params.userId,
+        deviceId: params.deviceId,
+        metadata: { conversationId: params.conversationId, epoch: params.epoch, reason: 'MISSING_MLS_EPOCH_SIG' },
+      });
+      throw new ForbiddenException('MLS epoch commit requires a valid ML-DSA-65 senderMlsSigB64 signature.');
+    }
 
     return this.prisma.$transaction(async (tx) => {
       const convRows = await tx.$queryRaw<Array<{ id: string; groupEpoch: number; type: string }>>`
@@ -847,14 +930,31 @@ export class PqcService {
       `;
       if (!convRows.length) throw new NotFoundException('Conversation not found.');
       const conv = convRows[0];
-      if (conv.type === 'DIRECT') {
-        throw new BadRequestException('MLS group epoch state applies only to GROUP or COMMUNITY_ANNOUNCEMENT.');
-      }
 
       const member = await tx.conversationMember.findUnique({
         where: { conversationId_userId: { conversationId: params.conversationId, userId: params.userId } },
       });
       if (!member) throw new ForbiddenException('You are not a member of this group.');
+
+      if (conv.type === 'DIRECT' && params.actionType === 'REMOVE') {
+        throw new BadRequestException('Cannot commit MLS member removal on a 1:1 DIRECT conversation.');
+      }
+
+      // Enforce OWNER/ADMIN authorization for membership-modifying MLS commits on multi-party groups
+      const isMembershipCommit =
+        Boolean(params.welcomeB64) || params.actionType === 'ADD' || params.actionType === 'REMOVE';
+      if (conv.type !== 'DIRECT' && isMembershipCommit && member.role !== MemberRole.OWNER && member.role !== MemberRole.ADMIN) {
+        await tx.securityMonitorEvent.create({
+          data: {
+            eventType: 'AUTH_FAILED',
+            severity: 'HIGH',
+            userId: params.userId,
+            deviceId: params.deviceId,
+            metadata: { conversationId: params.conversationId, role: member.role, reason: 'NON_ADMIN_MLS_MEMBERSHIP_COMMIT' },
+          },
+        });
+        throw new ForbiddenException('Only conversation owners or administrators can commit MLS membership changes.');
+      }
 
       const senderPqc = await tx.devicePqcIdentity.findFirst({
         where: { deviceId: params.deviceId, userId: params.userId, revokedAt: null },
@@ -863,21 +963,44 @@ export class PqcService {
         throw new ForbiddenException('Sender device lacks an active non-revoked PQC identity for MLS epoch commit.');
       }
 
-      const state = await tx.mlsGroupEpochState.upsert({
-        where: {
-          conversationId_epoch_senderDeviceId: {
-            conversationId: params.conversationId,
-            epoch: params.epoch,
-            senderDeviceId: params.deviceId,
+      // Verify ML-DSA-65 signature over canonical MLS epoch commit payload
+      const payloadHash = crypto
+        .createHash('sha384')
+        .update(JSON.stringify([params.commitB64 || '', params.welcomeB64 || '', params.groupInfoB64 || '']), 'utf8')
+        .digest('hex');
+      const authBytes = Buffer.from(
+        JSON.stringify(['zyro-mls-epoch-v2.7', params.conversationId, params.epoch, params.deviceId, suite, payloadHash]),
+        'utf8',
+      );
+      if (!verifyMlDsa65(base64ToBytes(params.senderMlsSigB64!), authBytes, base64ToBytes(senderPqc.mlDsa65PublicKeyB64))) {
+        await tx.securityMonitorEvent.create({
+          data: {
+            eventType: 'AUTH_FAILED',
+            severity: 'CRITICAL',
+            userId: params.userId,
+            deviceId: params.deviceId,
+            metadata: { conversationId: params.conversationId, epoch: params.epoch, reason: 'INVALID_MLS_EPOCH_SIG' },
           },
-        },
-        update: {
-          commitB64: params.commitB64 ?? undefined,
-          welcomeB64: params.welcomeB64 ?? undefined,
-          groupInfoB64: params.groupInfoB64 ?? undefined,
-          senderMlsSigB64: params.senderMlsSigB64 ?? undefined,
-        },
-        create: {
+        });
+        throw new ForbiddenException('Invalid ML-DSA-65 signature on MLS epoch commit.');
+      }
+
+      // Enforce strictly monotonic epoch progression (reject stale or conflicting overwrites)
+      if (params.epoch < conv.groupEpoch) {
+        throw new ConflictException(`Stale MLS epoch ${params.epoch} rejected (current groupEpoch=${conv.groupEpoch}).`);
+      }
+      const existingAtOrAbove = await tx.mlsGroupEpochState.findFirst({
+        where: { conversationId: params.conversationId, epoch: { gte: params.epoch } },
+        orderBy: { epoch: 'desc' },
+      });
+      if (existingAtOrAbove) {
+        throw new ConflictException(
+          `Conflicting MLS epoch ${params.epoch} rejected: epoch ${existingAtOrAbove.epoch} is already committed.`,
+        );
+      }
+
+      const state = await tx.mlsGroupEpochState.create({
+        data: {
           conversationId: params.conversationId,
           epoch: params.epoch,
           senderUserId: params.userId,
@@ -886,7 +1009,7 @@ export class PqcService {
           commitB64: params.commitB64 ?? null,
           welcomeB64: params.welcomeB64 ?? null,
           groupInfoB64: params.groupInfoB64 ?? null,
-          senderMlsSigB64: params.senderMlsSigB64 ?? null,
+          senderMlsSigB64: params.senderMlsSigB64,
         },
       });
 

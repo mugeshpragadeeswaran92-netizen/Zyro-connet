@@ -44,9 +44,26 @@ const fromUtf8 = (b: Uint8Array): string => new TextDecoder().decode(b);
 
 export function bytesToBase64(bytes: Uint8Array): string {
   if (typeof Buffer !== 'undefined') return Buffer.from(bytes).toString('base64');
-  let binary = '';
-  for (let i = 0; i < bytes.byteLength; i++) binary += String.fromCharCode(bytes[i]);
-  return btoa(binary);
+  const CHUNK_SIZE = 32 * 1024;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.byteLength; i += CHUNK_SIZE) {
+    const slice = bytes.subarray(i, Math.min(bytes.byteLength, i + CHUNK_SIZE));
+    parts.push(String.fromCharCode(...slice));
+  }
+  return btoa(parts.join(''));
+}
+
+export function constantTimeEqualBytes(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.byteLength !== b.byteLength) return false;
+  let diff = 0;
+  for (let i = 0; i < a.byteLength; i++) {
+    diff |= a[i] ^ b[i];
+  }
+  return diff === 0;
+}
+
+export function constantTimeEqualStrings(a: string, b: string): boolean {
+  return constantTimeEqualBytes(utf8(a), utf8(b));
 }
 
 export function base64ToBytes(b64: string): Uint8Array {
@@ -123,6 +140,9 @@ export function encapsulateXWing(publicKey: Uint8Array) {
 export function decapsulateXWing(cipherText: Uint8Array, secretKey: Uint8Array): Uint8Array {
   if (cipherText.byteLength !== PQC_EXPECTED_LENGTHS.xwingCiphertext) {
     throw new Error(`Invalid X-Wing ciphertext length: expected ${PQC_EXPECTED_LENGTHS.xwingCiphertext}, got ${cipherText.byteLength}`);
+  }
+  if (secretKey.byteLength !== PQC_EXPECTED_LENGTHS.xwingSecretKey) {
+    throw new Error(`Invalid X-Wing secret key length: expected ${PQC_EXPECTED_LENGTHS.xwingSecretKey}, got ${secretKey.byteLength}`);
   }
   return ml_kem768_x25519.decapsulate(cipherText, secretKey);
 }
@@ -215,6 +235,11 @@ export function decryptHybridEnvelope(
 ): string {
   if (envelope.protocol !== PQC_PROTOCOL_ID || envelope.algorithm !== PQC_ALGORITHM_ID) {
     throw new Error(`Downgrade/protocol mismatch rejected: expected ${PQC_PROTOCOL_ID}, got ${envelope.protocol}`);
+  }
+  if (envelope.envelopeVersion !== expectedCtx.envelopeVersion) {
+    throw new Error(
+      `Envelope version mismatch rejected: expected v${expectedCtx.envelopeVersion}, got v${envelope.envelopeVersion}`,
+    );
   }
   const expectedAad = buildHybridAad(expectedCtx);
   if (envelope.aad !== expectedAad) {
@@ -365,7 +390,7 @@ export function decryptChunkedFile(
   hashChunks.forEach((h, idx) => finalTagConcat.set(h, idx * 48));
   new DataView(finalTagConcat.buffer).setUint32(hashChunks.length * 48, chunks.length, false);
   const actualFinalTag = bytesToHex(sha384(finalTagConcat));
-  if (actualFinalTag !== expectedFinalTagSha384.toLowerCase()) {
+  if (!constantTimeEqualStrings(actualFinalTag, expectedFinalTagSha384.toLowerCase())) {
     throw new Error('Chunked file finalization tag SHA-384 mismatch (truncated or modified file).');
   }
 
@@ -490,13 +515,18 @@ export function wrapMediaDekWithXWing(params: {
 }
 
 export function unwrapMediaDekWithXWing(params: {
-  envelope: WrappedMediaDekEnvelope;
+  envelope: WrappedMediaDekEnvelope | { kemCiphertextB64: string; wrappedKeyB64: string; wrapIvB64: string; algorithm?: string; aad?: string };
   recipientXWingSecretKey: Uint8Array;
   fileId: string;
   conversationId: string;
   senderDeviceId: string;
   recipientDeviceId: string;
 }): Uint8Array {
+  if (params.envelope.algorithm !== PQC_ALGORITHM_ID) {
+    throw new Error(
+      `Media DEK envelope algorithm mismatch rejected: expected ${PQC_ALGORITHM_ID}, got ${params.envelope.algorithm || 'missing'}`,
+    );
+  }
   const expectedAad = JSON.stringify([
     'zyro-media-dek-wrap-v2.6',
     params.fileId,
@@ -504,8 +534,8 @@ export function unwrapMediaDekWithXWing(params: {
     params.senderDeviceId,
     params.recipientDeviceId,
   ]);
-  if (params.envelope.aad && params.envelope.aad !== expectedAad) {
-    throw new Error('Media DEK envelope AAD mismatch rejected.');
+  if (!params.envelope.aad || !constantTimeEqualStrings(params.envelope.aad, expectedAad)) {
+    throw new Error('Media DEK envelope AAD missing or mismatch rejected.');
   }
   const ctx: HybridTranscriptContext = {
     conversationId: params.conversationId,
@@ -545,4 +575,126 @@ export function buildKtCheckpointPayload(params: {
     ]),
   );
 }
+
+// --- 10. V2.7 Compact Binary Streaming Chunk Framing (`ZYROBIN1`) ---
+// Binary layout:
+//   8B magic "ZYROBIN1" | 4B uint32 manifestLen | manifestJsonBytes |
+//   N * [4B uint32 index | 1B isFinal | 12B nonce | 4B uint32 ctLen | ctBytes]
+
+export const ZYRO_BINARY_CHUNK_MAGIC = 'ZYROBIN1';
+
+export interface BinaryChunkedManifest {
+  version: number;
+  fileName: string;
+  mimeType: string;
+  totalPlaintextBytes: number;
+  chunkSizeBytes: number;
+  chunkCount: number;
+  baseNonceB64: string;
+  finalTagSha384: string;
+}
+
+export function encryptBinaryChunkFrame(params: {
+  rawDek: Uint8Array;
+  baseNonce8: Uint8Array;
+  ctx: ChunkedFileContext;
+  index: number;
+  isFinal: boolean;
+  plainSlice: Uint8Array;
+}): { frameBytes: Uint8Array; ctHashSha384: Uint8Array } {
+  const nonce = deriveChunkNonce(params.baseNonce8, params.index);
+  const aad = buildChunkAad(params.ctx, params.index, params.isFinal);
+  const ct = gcm(params.rawDek, nonce, aad).encrypt(params.plainSlice);
+  const frame = new Uint8Array(4 + 1 + 12 + 4 + ct.byteLength);
+  const view = new DataView(frame.buffer);
+  view.setUint32(0, params.index, false);
+  frame[4] = params.isFinal ? 1 : 0;
+  frame.set(nonce, 5);
+  view.setUint32(17, ct.byteLength, false);
+  frame.set(ct, 21);
+  return { frameBytes: frame, ctHashSha384: sha384(ct) };
+}
+
+export function computeFinalTagSha384Hex(hashChunks: Uint8Array[], totalChunks: number): string {
+  const finalTagConcat = new Uint8Array(hashChunks.length * 48 + 4);
+  hashChunks.forEach((h, idx) => finalTagConcat.set(h, idx * 48));
+  new DataView(finalTagConcat.buffer).setUint32(hashChunks.length * 48, totalChunks, false);
+  return bytesToHex(sha384(finalTagConcat));
+}
+
+export function buildBinaryChunkedHeader(manifest: BinaryChunkedManifest): Uint8Array {
+  const manifestBytes = utf8(JSON.stringify(manifest));
+  const hdr = new Uint8Array(8 + 4 + manifestBytes.byteLength);
+  hdr.set(utf8(ZYRO_BINARY_CHUNK_MAGIC), 0);
+  new DataView(hdr.buffer).setUint32(8, manifestBytes.byteLength, false);
+  hdr.set(manifestBytes, 12);
+  return hdr;
+}
+
+export function decryptBinaryChunkedFile(
+  binaryPayload: Uint8Array,
+  rawDek: Uint8Array,
+  ctx: ChunkedFileContext,
+): { manifest: BinaryChunkedManifest; plaintext: Uint8Array } {
+  if (binaryPayload.byteLength < 12 || fromUtf8(binaryPayload.subarray(0, 8)) !== ZYRO_BINARY_CHUNK_MAGIC) {
+    throw new Error('Invalid binary chunked file magic header.');
+  }
+  const view = new DataView(binaryPayload.buffer, binaryPayload.byteOffset, binaryPayload.byteLength);
+  const manifestLen = view.getUint32(8, false);
+  if (manifestLen === 0 || 12 + manifestLen > binaryPayload.byteLength) {
+    throw new Error('Corrupt binary chunked manifest length.');
+  }
+  const manifest = JSON.parse(fromUtf8(binaryPayload.subarray(12, 12 + manifestLen))) as BinaryChunkedManifest;
+  const baseNonce8 = base64ToBytes(manifest.baseNonceB64);
+  const plainParts: Uint8Array[] = [];
+  const hashChunks: Uint8Array[] = [];
+  let offset = 12 + manifestLen;
+  let totalPlainLen = 0;
+
+  for (let i = 0; i < manifest.chunkCount; i++) {
+    if (offset + 21 > binaryPayload.byteLength) {
+      throw new Error(`Truncated binary chunk frame header at chunk ${i}.`);
+    }
+    const idx = view.getUint32(offset, false);
+    const isFinal = binaryPayload[offset + 4] === 1;
+    const expectedFinal = i === manifest.chunkCount - 1;
+    if (idx !== i || isFinal !== expectedFinal) {
+      throw new Error(`Binary chunk ordering/finalization violation at index ${i}.`);
+    }
+    const nonce = binaryPayload.subarray(offset + 5, offset + 17);
+    const expectedNonce = deriveChunkNonce(baseNonce8, i);
+    if (!constantTimeEqualBytes(nonce, expectedNonce)) {
+      throw new Error(`Binary chunk nonce mismatch at index ${i}.`);
+    }
+    const ctLen = view.getUint32(offset + 17, false);
+    offset += 21;
+    if (offset + ctLen > binaryPayload.byteLength) {
+      throw new Error(`Truncated binary chunk ciphertext at index ${i}.`);
+    }
+    const ct = binaryPayload.subarray(offset, offset + ctLen);
+    offset += ctLen;
+
+    const pt = gcm(rawDek, nonce, buildChunkAad({ ...ctx, contentVersion: manifest.version || ctx.contentVersion }, i, expectedFinal)).decrypt(ct);
+    plainParts.push(pt);
+    hashChunks.push(sha384(ct));
+    totalPlainLen += pt.byteLength;
+  }
+
+  if (offset !== binaryPayload.byteLength) {
+    throw new Error('Trailing unexpected bytes after final binary chunk.');
+  }
+  const actualFinalTag = computeFinalTagSha384Hex(hashChunks, manifest.chunkCount);
+  if (!constantTimeEqualStrings(actualFinalTag, manifest.finalTagSha384.toLowerCase())) {
+    throw new Error('Binary chunked file finalization tag SHA-384 mismatch.');
+  }
+
+  const out = new Uint8Array(totalPlainLen);
+  let pos = 0;
+  for (const part of plainParts) {
+    out.set(part, pos);
+    pos += part.byteLength;
+  }
+  return { manifest, plaintext: out };
+}
+
 

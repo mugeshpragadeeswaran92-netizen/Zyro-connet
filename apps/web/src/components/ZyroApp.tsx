@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useEffect, useRef, useState, useCallback } from 'react';
+import dynamic from 'next/dynamic';
 import { io, Socket } from 'socket.io-client';
 import {
   MessageSquare,
@@ -74,6 +75,7 @@ import {
 import { encryptFileForUpload } from '@/lib/media-crypto';
 import {
   acceptChangedPeerPqcIdentity,
+  advanceMlsRatchetPcs,
   decryptDirectPqcMessage,
   decryptMlsGroupMessageFromApi,
   encryptDirectPqcMessage,
@@ -85,8 +87,19 @@ import {
   type PeerPqcDevice,
   type StoredWebPqcIdentity,
 } from '@/lib/pqc-client';
-import { AuthScreen } from './AuthScreen';
-import { CallsPanel, CommunitiesPanel, EcosystemModesPanel, SettingsPanel, UpdatesPanel, ZyroAiPanel } from './EcosystemPanels';
+import type { ActiveCallState } from './CallOverlay';
+
+const AuthScreen = dynamic(() => import('./AuthScreen').then((m) => m.AuthScreen), { ssr: false });
+const CallsPanel = dynamic(() => import('./EcosystemPanels').then((m) => m.CallsPanel), { ssr: false });
+const CommunitiesPanel = dynamic(() => import('./EcosystemPanels').then((m) => m.CommunitiesPanel), { ssr: false });
+const EcosystemModesPanel = dynamic(() => import('./EcosystemPanels').then((m) => m.EcosystemModesPanel), { ssr: false });
+const SettingsPanel = dynamic(() => import('./EcosystemPanels').then((m) => m.SettingsPanel), { ssr: false });
+const UpdatesPanel = dynamic(() => import('./EcosystemPanels').then((m) => m.UpdatesPanel), { ssr: false });
+const ZyroAiPanel = dynamic(() => import('./EcosystemPanels').then((m) => m.ZyroAiPanel), { ssr: false });
+const CallOverlay = dynamic(() => import('./CallOverlay').then((m) => m.CallOverlay), { ssr: false });
+const NewChatModal = dynamic(() => import('./ChatModals').then((m) => m.NewChatModal), { ssr: false });
+const NewGroupModal = dynamic(() => import('./ChatModals').then((m) => m.NewGroupModal), { ssr: false });
+const PollModal = dynamic(() => import('./ChatModals').then((m) => m.PollModal), { ssr: false });
 
 type NavTab = 'chats' | 'calls' | 'updates' | 'communities' | 'ai' | 'modes' | 'settings';
 type MsgSecurityBadge = 'PQC PROTECTED' | 'HYBRID PROTECTED' | 'CLASSICAL — NOT ALLOWED' | 'IDENTITY NOT VERIFIED';
@@ -109,6 +122,8 @@ export function ZyroApp() {
   const [memberPqcMap, setMemberPqcMap] = useState<Record<string, PeerPqcDevice[]>>({});
   const [pqcBlockedReason, setPqcBlockedReason] = useState<string | null>(null);
   const [fileIntegrityLabel, setFileIntegrityLabel] = useState<'FILE INTEGRITY VERIFIED' | 'FILE INTEGRITY FAILED' | null>(null);
+  const [pcsRotating, setPcsRotating] = useState(false);
+  const [recordingVoice, setRecordingVoice] = useState(false);
   const [composer, setComposer] = useState('');
   const [replyTo, setReplyTo] = useState<any>(null);
   const [editingMsg, setEditingMsg] = useState<any>(null);
@@ -139,19 +154,9 @@ export function ZyroApp() {
   const [pollOptions, setPollOptions] = useState(['', '']);
 
   // WebRTC Calling state
-  const [callState, setCallState] = useState<{
-    active: boolean;
-    incoming: boolean;
-    callId?: string;
-    conversationId?: string;
-    peerUserId?: string;
-    peerName?: string;
-    type: 'VOICE' | 'VIDEO';
-    offer?: any;
-    duration: number;
-    muted: boolean;
-    camOff: boolean;
-  } | null>(null);
+  const [callState, setCallState] = useState<ActiveCallState | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const voiceChunksRef = useRef<BlobPart[]>([]);
 
   const socketRef = useRef<Socket | null>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
@@ -323,6 +328,7 @@ export function ZyroApp() {
               conversationId: convId,
               myIdentity: activeId,
               senderMlDsa65PublicKeyB64: senderPqcDev?.mlDsa65PublicKeyB64,
+              trustedPeers: Object.values(pqcMap).flat(),
             });
             entries[m.id] = dec.plaintext;
             badges[m.id] = dec.verifiedSender ? 'PQC PROTECTED' : 'IDENTITY NOT VERIFIED';
@@ -509,6 +515,14 @@ export function ZyroApp() {
       const activeId = pqcIdentity || (myDevId ? await ensureAndRegisterWebPqcIdentity(myDevId).catch(() => null) : null);
       if (activeId && !pqcIdentity) setPqcIdentity(activeId);
 
+      const allPeers = Object.values(pqcMap).flat();
+      const everyMemberHasKeyPkg =
+        Boolean(activeId) &&
+        (convObj?.members || []).length > 0 &&
+        (convObj?.members || []).every((m: any) =>
+          (pqcMap[m.userId] || []).some((d) => Boolean(d.keyPackageB64)),
+        );
+
       // Fail-closed check when HYBRID_PQ_REQUIRED is enforced
       if ((policy?.minSecurityRank ?? 200) >= 300) {
         const memberIds: string[] = (convObj?.members || []).map((m: any) => m.userId);
@@ -519,16 +533,32 @@ export function ZyroApp() {
           setPqcBlockedReason(
             `CLASSICAL — NOT ALLOWED: ${missingPq.length} participant(s) have no active PQC device key.`,
           );
-        } else if (convObj && convObj.type !== 'DIRECT') {
-          const pkgs = Object.values(pqcMap)
-            .flat()
+        } else if (convObj && (convObj.type !== 'DIRECT' || everyMemberHasKeyPkg)) {
+          const pkgs = allPeers
             .map((d) => d.keyPackageB64)
             .filter((k): k is string => Boolean(k));
+          try {
+            await ensureMlsGroupSession({
+              conversationId: activeConvId,
+              myIdentity: activeId,
+              memberKeyPackagesB64: pkgs,
+              trustedPeers: allPeers,
+            });
+          } catch (mlsErr: any) {
+            setPqcBlockedReason(mlsErr?.message || 'MLS PQC session verification failed.');
+          }
+        }
+      } else if (convObj && activeId && everyMemberHasKeyPkg) {
+        const pkgs = allPeers.map((d) => d.keyPackageB64).filter((k): k is string => Boolean(k));
+        try {
           await ensureMlsGroupSession({
             conversationId: activeConvId,
             myIdentity: activeId,
             memberKeyPackagesB64: pkgs,
-          }).catch(() => {});
+            trustedPeers: allPeers,
+          });
+        } catch {
+          // Preferred policy still allows static X-Wing fallback if MLS sync hasn't started
         }
       }
 
@@ -614,6 +644,7 @@ export function ZyroApp() {
           conversationId: activeConvId,
           myIdentity: activeId,
           memberKeyPackagesB64: pkgs,
+          trustedPeers: allPqcPeers,
         });
         return encryptMlsGroupMessageForApi({
           conversationId: activeConvId,
@@ -644,8 +675,30 @@ export function ZyroApp() {
       return { ...res, groupEpoch: epoch };
     }
 
-    // 1:1 Direct Message: Use X-Wing + HKDF-SHA-384 + AES-256-GCM + ML-DSA-65 sender auth whenever available
+    // 1:1 Direct Message: Prefer 2-party RFC 9420 MLS (X-Wing + ML-DSA-65) for continuous FS/PCS
+    // whenever every participant has an active KeyPackage; otherwise use X-Wing hybrid PQC envelope.
     if (everyMemberHasPq && activeId) {
+      const dmKeyPackages = allPqcPeers.map((d) => d.keyPackageB64).filter((k): k is string => Boolean(k));
+      const everyMemberHasKeyPackage = (activeConv?.members || []).every((m: any) =>
+        (memberPqcMap[m.userId] || []).some((d) => Boolean(d.keyPackageB64)),
+      );
+      if (everyMemberHasKeyPackage && dmKeyPackages.length >= 2) {
+        const mlsSession = await ensureMlsGroupSession({
+          conversationId: activeConvId,
+          myIdentity: activeId,
+          memberKeyPackagesB64: dmKeyPackages,
+          trustedPeers: allPqcPeers,
+        });
+        const epoch = Math.max(activeConv?.groupEpoch || 1, mlsSession.epoch || 1);
+        return encryptMlsGroupMessageForApi({
+          conversationId: activeConvId,
+          plaintext,
+          clientMessageId,
+          groupEpoch: epoch,
+          myIdentity: activeId,
+          policyVersion,
+        });
+      }
       const recipientPqcDevices = (memberPqcMap[peerMember?.id] || []).filter((d) => d.deviceId !== activeId.deviceId);
       return encryptDirectPqcMessage({
         plaintext,
@@ -758,9 +811,11 @@ export function ZyroApp() {
     }
   }
 
-  async function handleFileUpload(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    if (!file || !activeConvId) return;
+  async function uploadAndSendEncryptedBlob(
+    file: File,
+    forcedType?: 'IMAGE' | 'VIDEO' | 'VOICE' | 'DOCUMENT',
+  ) {
+    if (!activeConvId) return;
 
     const policyRank = convPolicy?.minSecurityRank ?? 200;
     const myDevId = typeof window !== 'undefined' ? localStorage.getItem('zyro_device_id') || '' : '';
@@ -854,7 +909,17 @@ export function ZyroApp() {
       }
       setFileIntegrityLabel('FILE INTEGRITY VERIFIED');
 
-      const desc = `📎 Encrypted attachment${chunkInfo ? ` (${chunkInfo.chunkCount} chunks, SHA-384 ${finalTagSha384?.slice(0, 12)})` : ''}: ${rec.fileName} (${(rec.sizeBytes / 1024).toFixed(1)} KB)`;
+      const resolvedType =
+        forcedType ||
+        (file.type.startsWith('image/')
+          ? 'IMAGE'
+          : file.type.startsWith('video/')
+            ? 'VIDEO'
+            : file.type.startsWith('audio/')
+              ? 'VOICE'
+              : 'DOCUMENT');
+      const prefix = resolvedType === 'VOICE' ? '🎙️ Encrypted voice note' : '📎 Encrypted attachment';
+      const desc = `${prefix}${chunkInfo ? ` (${chunkInfo.chunkCount} chunks, SHA-384 ${finalTagSha384?.slice(0, 12)})` : ''}: ${rec.fileName} (${(rec.sizeBytes / 1024).toFixed(1)} KB)`;
       const msgEnc = await encryptForActiveConversation(desc, fileClientMessageId);
       socketRef.current?.emit('message:send', {
         conversationId: activeConvId,
@@ -869,12 +934,64 @@ export function ZyroApp() {
         policyVersion: msgEnc.policyVersion,
         envelopeVersion: msgEnc.envelopeVersion ?? 2,
         ...(msgEnc.groupEpoch ? { groupEpoch: msgEnc.groupEpoch } : {}),
-        type: file.type.startsWith('image/') ? 'IMAGE' : file.type.startsWith('video/') ? 'VIDEO' : 'DOCUMENT',
+        type: resolvedType,
       });
     } catch (err: any) {
       setFileIntegrityLabel('FILE INTEGRITY FAILED');
       alert(err?.message || 'Encrypted media upload failed.');
     }
+  }
+
+  async function handleFileUpload(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    await uploadAndSendEncryptedBlob(file);
+  }
+
+  async function handleToggleVoiceNote() {
+    if (recordingVoice && mediaRecorderRef.current) {
+      mediaRecorderRef.current.stop();
+      setRecordingVoice(false);
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const recorder = new MediaRecorder(stream);
+      voiceChunksRef.current = [];
+      recorder.ondataavailable = (evt) => {
+        if (evt.data.size > 0) voiceChunksRef.current.push(evt.data);
+      };
+      recorder.onstop = async () => {
+        stream.getTracks().forEach((tr) => tr.stop());
+        const audioBlob = new Blob(voiceChunksRef.current, { type: recorder.mimeType || 'audio/webm' });
+        voiceChunksRef.current = [];
+        if (audioBlob.size > 0) {
+          const voiceFile = new File([audioBlob], `voice-note-${Date.now()}.webm`, {
+            type: audioBlob.type || 'audio/webm',
+          });
+          await uploadAndSendEncryptedBlob(voiceFile, 'VOICE');
+        }
+      };
+      mediaRecorderRef.current = recorder;
+      recorder.start();
+      setRecordingVoice(true);
+    } catch (err: any) {
+      alert(`Microphone access failed: ${err?.message || 'Unavailable'}`);
+    }
+  }
+
+  function attachIceRecoveryHandlers(pc: RTCPeerConnection) {
+    let restartedOnce = false;
+    pc.oniceconnectionstatechange = () => {
+      const state = pc.iceConnectionState;
+      setCallState((prev) => (prev ? { ...prev, iceStatus: state } : null));
+      if ((state === 'disconnected' || state === 'failed') && !restartedOnce) {
+        restartedOnce = true;
+        if (typeof pc.restartIce === 'function') {
+          pc.restartIce();
+        }
+      }
+    };
   }
 
   async function startCall(type: 'VOICE' | 'VIDEO') {
@@ -887,6 +1004,7 @@ export function ZyroApp() {
 
       const pc = new RTCPeerConnection({ iceServers: ice.iceServers });
       pcRef.current = pc;
+      attachIceRecoveryHandlers(pc);
       stream.getTracks().forEach((track) => pc.addTrack(track, stream));
 
       pc.ontrack = (evt) => {
@@ -909,6 +1027,7 @@ export function ZyroApp() {
             duration: 0,
             muted: false,
             camOff: type === 'VOICE',
+            iceStatus: pc.iceConnectionState,
           });
           pc.onicecandidate = (evt) => {
             if (evt.candidate) {
@@ -931,6 +1050,7 @@ export function ZyroApp() {
 
     const pc = new RTCPeerConnection({ iceServers: ice.iceServers });
     pcRef.current = pc;
+    attachIceRecoveryHandlers(pc);
     stream.getTracks().forEach((track) => pc.addTrack(track, stream));
     pc.ontrack = (evt) => {
       if (remoteVideoRef.current) remoteVideoRef.current.srcObject = evt.streams[0];
@@ -944,7 +1064,7 @@ export function ZyroApp() {
     const answer = await pc.createAnswer();
     await pc.setLocalDescription(answer);
     socketRef.current?.emit('call:answer', { callId: callState.callId, targetUserId: callState.peerUserId, answer });
-    setCallState((prev) => (prev ? { ...prev, incoming: false } : null));
+    setCallState((prev) => (prev ? { ...prev, incoming: false, iceStatus: pc.iceConnectionState } : null));
   }
 
   function cleanupCall() {
@@ -966,7 +1086,7 @@ export function ZyroApp() {
   if (!authChecked) {
     return (
       <div className="min-h-screen flex flex-col items-center justify-center bg-[#040B1A] text-white gap-4">
-        <img src="/zyro-logo.png" alt="ZYRO Connect" className="w-24 h-24 rounded-2xl animate-pulse" />
+        <img src="/zyro-logo.webp" alt="ZYRO Connect" className="w-24 h-24 rounded-2xl animate-pulse" />
         <p className="text-sm text-[#00D4FF] tracking-wide">Connecting Beyond Boundaries...</p>
       </div>
     );
@@ -1004,7 +1124,7 @@ export function ZyroApp() {
       {/* Desktop Navigation Rail */}
       <aside className="hidden md:flex flex-col items-center justify-between w-16 py-4 bg-[#060E20] border-r border-[#183058] shrink-0">
         <div className="flex flex-col items-center gap-4">
-          <img src="/zyro-logo.png" alt="ZYRO" className="w-10 h-10 rounded-xl ring-1 ring-[#00A3FF]/40" />
+          <img src="/zyro-logo.webp" alt="ZYRO" className="w-10 h-10 rounded-xl ring-1 ring-[#00A3FF]/40" />
           <nav className="flex flex-col gap-1.5 mt-2">
             {navItems.map((item) => {
               const Icon = item.icon;
@@ -1148,7 +1268,7 @@ export function ZyroApp() {
             <section className={`${activeConvId ? 'flex' : 'hidden md:flex'} flex-1 flex-col min-w-0 bg-[var(--bg-app)]`}>
               {!activeConv ? (
                 <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
-                  <img src="/zyro-logo.png" alt="ZYRO Connect" className="w-28 h-28 rounded-3xl mb-5 shadow-2xl ring-1 ring-[#00A3FF]/30" />
+                  <img src="/zyro-logo.webp" alt="ZYRO Connect" className="w-28 h-28 rounded-3xl mb-5 shadow-2xl ring-1 ring-[#00A3FF]/30" />
                   <h2 className="text-2xl font-bold mb-2">Connect Beyond Boundaries.</h2>
                   <p className="text-sm text-[#8EA7CF] max-w-md mb-6">
                     Select a conversation or start a new end-to-end encrypted chat by <code className="text-[#00D4FF]">@username</code> without sharing your phone number.
@@ -1413,6 +1533,19 @@ export function ZyroApp() {
                         <Paperclip className="w-5 h-5" />
                         <input type="file" disabled={Boolean(pqcBlockedReason)} onChange={handleFileUpload} className="hidden" />
                       </label>
+                      <button
+                        type="button"
+                        disabled={Boolean(pqcBlockedReason)}
+                        onClick={handleToggleVoiceNote}
+                        title={recordingVoice ? 'Stop & Send Encrypted Voice Note' : 'Record Encrypted Voice Note'}
+                        className={`p-2.5 rounded-xl transition ${
+                          recordingVoice
+                            ? 'bg-red-500/20 text-red-300 border border-red-500/50 animate-pulse'
+                            : 'text-[#8EA7CF] hover:bg-[#102040] hover:text-white'
+                        } disabled:opacity-40`}
+                      >
+                        <Mic className="w-5 h-5" />
+                      </button>
                       <input
                         disabled={Boolean(pqcBlockedReason)}
                         value={composer}
@@ -1453,12 +1586,36 @@ export function ZyroApp() {
                     </span>
                   </div>
                   <p className="text-[11px] text-[#8EA7CF]">
-                    Protocol: {activeConv.type === 'DIRECT' ? 'X-Wing (X25519+ML-KEM-768) + ML-DSA-65' : 'RFC 9420 MLS (X-Wing + ML-DSA-65)'}
+                    Protocol: RFC 9420 MLS (X-Wing + ML-DSA-65) • Epoch {activeConv.groupEpoch || 1}
                   </p>
                   {pqcIdentity && (
                     <div className="text-[10px] font-mono text-[#9FB4D9] break-all">
                       My PQC FP: {pqcIdentity.hybridFingerprint.slice(0, 24)}...
                     </div>
+                  )}
+                  {pqcIdentity && (
+                    <button
+                      type="button"
+                      disabled={pcsRotating}
+                      onClick={async () => {
+                        setPcsRotating(true);
+                        try {
+                          await advanceMlsRatchetPcs({
+                            conversationId: activeConv.id,
+                            myIdentity: pqcIdentity,
+                            trustedPeers: Object.values(memberPqcMap).flat(),
+                          });
+                          await loadConversations();
+                        } catch (err: any) {
+                          alert(err?.message || 'Could not rotate MLS session keys.');
+                        } finally {
+                          setPcsRotating(false);
+                        }
+                      }}
+                      className="w-full py-1.5 rounded-xl bg-[#00A3FF]/15 border border-[#00A3FF]/40 text-[#00D4FF] text-xs font-semibold hover:bg-[#00A3FF]/25 disabled:opacity-50"
+                    >
+                      {pcsRotating ? 'Rotating PCS Epoch...' : 'Rotate Session Keys (PCS Epoch)'}
+                    </button>
                   )}
                   {convPolicy?.securityProfile !== 'HYBRID_PQ_REQUIRED' ? (
                     <button
@@ -1567,185 +1724,80 @@ export function ZyroApp() {
         })}
       </nav>
 
-      {/* Modal: New Direct Chat by @username */}
+      {/* Lazy Modal: New Direct Chat by @username */}
       {showNewChat && (
-        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
-          <div className="w-full max-w-md rounded-2xl bg-[#081226] border border-[#183058] p-5 space-y-4">
-            <div className="flex items-center justify-between">
-              <h3 className="font-bold text-sm">New Private Chat (by @username)</h3>
-              <button onClick={() => setShowNewChat(false)}><X className="w-4 h-4" /></button>
-            </div>
-            <input
-              autoFocus
-              value={userSearchQ}
-              onChange={(e) => setUserSearchQ(e.target.value)}
-              placeholder="Search @username or name..."
-              className="w-full bg-[#0F1F3D] border border-[#183058] rounded-xl px-4 py-2.5 text-sm focus:outline-none focus:border-[#00A3FF]"
-            />
-            <div className="max-h-60 overflow-y-auto space-y-2">
-              {userSearchResults.map((u) => (
-                <button
-                  key={u.id}
-                  onClick={async () => {
-                    const conv = await apiFetch('/conversations/direct', { method: 'POST', body: JSON.stringify({ targetUserId: u.id }) });
-                    await loadConversations();
-                    setActiveConvId(conv.id);
-                    setShowNewChat(false);
-                    setUserSearchQ('');
-                  }}
-                  className="w-full p-3 rounded-xl bg-[#0F1F3D] hover:bg-[#162C54] flex items-center justify-between text-left"
-                >
-                  <div>
-                    <div className="font-semibold text-sm">{u.displayName}</div>
-                    <div className="text-xs text-[#00D4FF]">@{u.username}</div>
-                  </div>
-                  <span className="text-xs text-[#8EA7CF]">Chat →</span>
-                </button>
-              ))}
-            </div>
-          </div>
-        </div>
+        <NewChatModal
+          userSearchQ={userSearchQ}
+          setUserSearchQ={setUserSearchQ}
+          userSearchResults={userSearchResults}
+          onSelectUser={async (userId) => {
+            const conv = await apiFetch('/conversations/direct', { method: 'POST', body: JSON.stringify({ targetUserId: userId }) });
+            await loadConversations();
+            setActiveConvId(conv.id);
+            setShowNewChat(false);
+            setUserSearchQ('');
+          }}
+          onClose={() => setShowNewChat(false)}
+        />
       )}
 
-      {/* Modal: New Group */}
+      {/* Lazy Modal: New Group */}
       {showNewGroup && (
-        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
-          <form
-            onSubmit={async (e) => {
-              e.preventDefault();
-              const conv = await apiFetch('/conversations/group', {
-                method: 'POST',
-                body: JSON.stringify({ title: groupTitle, memberIds: groupMemberIds }),
-              });
-              await loadConversations();
-              setActiveConvId(conv.id);
-              setGroupTitle('');
-              setGroupMemberIds([]);
-              setShowNewGroup(false);
-            }}
-            className="w-full max-w-md rounded-2xl bg-[#081226] border border-[#183058] p-5 space-y-4"
-          >
-            <div className="flex items-center justify-between">
-              <h3 className="font-bold text-sm">Create Group</h3>
-              <button type="button" onClick={() => setShowNewGroup(false)}><X className="w-4 h-4" /></button>
-            </div>
-            <input
-              required
-              value={groupTitle}
-              onChange={(e) => setGroupTitle(e.target.value)}
-              placeholder="Group name"
-              className="w-full bg-[#0F1F3D] border border-[#183058] rounded-xl px-4 py-2.5 text-sm"
-            />
-            <button type="submit" className="w-full py-2.5 rounded-xl bg-[#00A3FF] text-[#040B1A] font-semibold text-sm">
-              Create Group
-            </button>
-          </form>
-        </div>
+        <NewGroupModal
+          groupTitle={groupTitle}
+          setGroupTitle={setGroupTitle}
+          groupMemberIds={groupMemberIds}
+          setGroupMemberIds={setGroupMemberIds}
+          onCreated={async (convId) => {
+            await loadConversations();
+            setActiveConvId(convId);
+            setShowNewGroup(false);
+          }}
+          onClose={() => setShowNewGroup(false)}
+        />
       )}
 
-      {/* Modal: Group Poll */}
+      {/* Lazy Modal: Group Poll */}
       {showPollModal && activeConvId && (
-        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
-          <form
-            onSubmit={async (e) => {
-              e.preventDefault();
-              await apiFetch(`/conversations/${activeConvId}/polls`, {
-                method: 'POST',
-                body: JSON.stringify({ question: pollQuestion, options: pollOptions }),
-              });
-              await loadConversations();
-              setPollQuestion('');
-              setPollOptions(['', '']);
-              setShowPollModal(false);
-            }}
-            className="w-full max-w-md rounded-2xl bg-[#081226] border border-[#183058] p-5 space-y-3"
-          >
-            <div className="flex items-center justify-between">
-              <h3 className="font-bold text-sm">Create Poll</h3>
-              <button type="button" onClick={() => setShowPollModal(false)}><X className="w-4 h-4" /></button>
-            </div>
-            <input required value={pollQuestion} onChange={(e) => setPollQuestion(e.target.value)} placeholder="Ask a question..." className="w-full bg-[#0F1F3D] border border-[#183058] rounded-xl px-3 py-2 text-xs" />
-            {pollOptions.map((o, idx) => (
-              <input
-                key={idx}
-                required
-                value={o}
-                onChange={(e) => setPollOptions((p) => p.map((x, i) => (i === idx ? e.target.value : x)))}
-                placeholder={`Option ${idx + 1}`}
-                className="w-full bg-[#0F1F3D] border border-[#183058] rounded-xl px-3 py-2 text-xs"
-              />
-            ))}
-            <button type="submit" className="w-full py-2.5 rounded-xl bg-[#00A3FF] text-[#040B1A] font-semibold text-xs">Publish Poll</button>
-          </form>
-        </div>
+        <PollModal
+          activeConvId={activeConvId}
+          pollQuestion={pollQuestion}
+          setPollQuestion={setPollQuestion}
+          pollOptions={pollOptions}
+          setPollOptions={setPollOptions}
+          onPublished={async () => {
+            await loadConversations();
+            setShowPollModal(false);
+          }}
+          onClose={() => setShowPollModal(false)}
+        />
       )}
 
-      {/* Active / Incoming WebRTC Call Overlay */}
+      {/* Lazy Active / Incoming WebRTC Call Overlay */}
       {callState?.active && (
-        <div className="fixed inset-0 z-50 bg-[#040B1A]/95 flex flex-col items-center justify-center p-6 gap-6 text-white">
-          <img src="/zyro-logo.png" alt="ZYRO Call" className="w-16 h-16 rounded-2xl ring-2 ring-[#00A3FF]" />
-          <div className="text-center">
-            <h3 className="text-2xl font-bold">{callState.peerName}</h3>
-            <p className="text-sm text-[#00D4FF]">
-              {callState.incoming
-                ? `Incoming ${callState.type} Call...`
-                : `${callState.type} Call • ${Math.floor(callState.duration / 60)}:${String(callState.duration % 60).padStart(2, '0')}`}
-            </p>
-          </div>
-          <div className="flex gap-4">
-            <video ref={remoteVideoRef} autoPlay playsInline className="w-64 h-44 rounded-2xl bg-[#0A162E] object-cover border border-[#183058]" />
-            <video ref={localVideoRef} autoPlay muted playsInline className="w-32 h-44 rounded-2xl bg-[#0A162E] object-cover border border-[#183058]" />
-          </div>
-          <div className="flex items-center gap-4">
-            {callState.incoming ? (
-              <>
-                <button onClick={acceptIncomingCall} className="px-6 py-3 rounded-full bg-emerald-500 font-semibold text-sm">Accept</button>
-                <button
-                  onClick={() => {
-                    socketRef.current?.emit('call:reject', { callId: callState.callId, targetUserId: callState.peerUserId });
-                    cleanupCall();
-                  }}
-                  className="px-6 py-3 rounded-full bg-red-500 font-semibold text-sm"
-                >
-                  Reject
-                </button>
-              </>
-            ) : (
-              <>
-                <button
-                  onClick={() => {
-                    localStreamRef.current?.getAudioTracks().forEach((t) => (t.enabled = !t.enabled));
-                    setCallState((p) => (p ? { ...p, muted: !p.muted } : null));
-                  }}
-                  className="p-3.5 rounded-full bg-[#102040]"
-                >
-                  {callState.muted ? <MicOff className="w-5 h-5" /> : <Mic className="w-5 h-5" />}
-                </button>
-                <button
-                  onClick={() => {
-                    localStreamRef.current?.getVideoTracks().forEach((t) => (t.enabled = !t.enabled));
-                    setCallState((p) => (p ? { ...p, camOff: !p.camOff } : null));
-                  }}
-                  className="p-3.5 rounded-full bg-[#102040]"
-                >
-                  {callState.camOff ? <VideoOff className="w-5 h-5" /> : <Video className="w-5 h-5" />}
-                </button>
-                <button onClick={toggleScreenShare} className="p-3.5 rounded-full bg-[#102040]" title="Share Screen">
-                  <MonitorUp className="w-5 h-5" />
-                </button>
-                <button
-                  onClick={() => {
-                    socketRef.current?.emit('call:end', { callId: callState.callId, conversationId: callState.conversationId });
-                    cleanupCall();
-                  }}
-                  className="p-3.5 rounded-full bg-red-500"
-                >
-                  <PhoneOff className="w-5 h-5" />
-                </button>
-              </>
-            )}
-          </div>
-        </div>
+        <CallOverlay
+          callState={callState}
+          remoteVideoRef={remoteVideoRef}
+          localVideoRef={localVideoRef}
+          onAccept={acceptIncomingCall}
+          onReject={() => {
+            socketRef.current?.emit('call:reject', { callId: callState.callId, targetUserId: callState.peerUserId });
+            cleanupCall();
+          }}
+          onToggleMute={() => {
+            localStreamRef.current?.getAudioTracks().forEach((t) => (t.enabled = !t.enabled));
+            setCallState((p) => (p ? { ...p, muted: !p.muted } : null));
+          }}
+          onToggleCam={() => {
+            localStreamRef.current?.getVideoTracks().forEach((t) => (t.enabled = !t.enabled));
+            setCallState((p) => (p ? { ...p, camOff: !p.camOff } : null));
+          }}
+          onShareScreen={toggleScreenShare}
+          onEnd={() => {
+            socketRef.current?.emit('call:end', { callId: callState.callId, conversationId: callState.conversationId });
+            cleanupCall();
+          }}
+        />
       )}
     </div>
   );

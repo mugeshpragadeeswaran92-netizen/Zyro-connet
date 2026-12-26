@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import '../services/api_client.dart';
 import '../services/native_crypto.dart';
+import '../services/scam_shield.dart';
 import '../services/secure_store.dart';
 
 /// V2.3 Hardened Encrypted Conversation View (Private & Group Chats).
@@ -610,7 +611,11 @@ class _ConversationScreenState extends State<ConversationScreen> {
                           final m = visible[idx];
                           final id = m['id'].toString();
                           final isMe = m['senderId'] == widget.currentUser['id'];
+                          final hasPlain = _decryptedText.containsKey(id);
                           final text = _decryptedText[id] ?? '[Decrypting...]';
+                          final scam = (!isMe && hasPlain)
+                              ? ZyroOnDeviceScamShield.analyzeMessage(text)
+                              : null;
                           final reactions = (m['reactions'] as List<dynamic>? ?? [])
                               .map((r) => (r['emoji'] ?? '').toString())
                               .join(' ');
@@ -636,6 +641,31 @@ class _ConversationScreenState extends State<ConversationScreen> {
                                 child: Column(
                                   crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
+                                    if (scam != null && scam.level != 'SAFE' && scam.findings.isNotEmpty) ...[
+                                      Container(
+                                        margin: const EdgeInsets.only(bottom: 6),
+                                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+                                        decoration: BoxDecoration(
+                                          color: scam.level == 'HIGH_RISK'
+                                              ? const Color(0xFF7F1D1D)
+                                              : const Color(0xFF78350F),
+                                          borderRadius: BorderRadius.circular(8),
+                                          border: Border.all(
+                                            color: scam.level == 'HIGH_RISK'
+                                                ? Colors.redAccent
+                                                : Colors.amber,
+                                          ),
+                                        ),
+                                        child: Text(
+                                          '🛡️ On-Device Scam Shield (${scam.level}): ${scam.findings.first.label}',
+                                          style: const TextStyle(
+                                            fontSize: 11,
+                                            fontWeight: FontWeight.w600,
+                                            color: Colors.white,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
                                     Text(text, style: const TextStyle(fontSize: 14)),
                                     if (reactions.isNotEmpty) ...[
                                       const SizedBox(height: 4),

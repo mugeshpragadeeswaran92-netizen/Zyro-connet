@@ -98,6 +98,15 @@ export function validateSecurityConfig(env: NodeJS.ProcessEnv = process.env): {
       errors.push('MFA_ENCRYPTION_KEY must not use a placeholder or development value.');
     }
 
+    const ktSeed = env.ZYRO_KT_CHECKPOINT_SEED || '';
+    if (!ktSeed) {
+      errors.push('ZYRO_KT_CHECKPOINT_SEED is required in production.');
+    } else if (ktSeed.length < 32) {
+      errors.push('ZYRO_KT_CHECKPOINT_SEED must be at least 32 characters in production.');
+    } else if (isWeakOrPlaceholder(ktSeed)) {
+      errors.push('ZYRO_KT_CHECKPOINT_SEED must not use a placeholder or development value.');
+    }
+
     const origins = getCorsOrigins(env);
     if (origins.length === 0) {
       errors.push('CORS_ORIGINS must specify an explicit origin allowlist in production.');
@@ -120,6 +129,25 @@ export function validateSecurityConfig(env: NodeJS.ProcessEnv = process.env): {
   }
 
   return { valid: errors.length === 0, errors };
+}
+
+let ephemeralKtCheckpointSeed: string | null = null;
+
+export function getKtCheckpointSeed(env: NodeJS.ProcessEnv = process.env): string {
+  const val = env.ZYRO_KT_CHECKPOINT_SEED || '';
+  if (val.length >= 32 && !isWeakOrPlaceholder(val)) {
+    return val;
+  }
+  if (isProduction(env)) {
+    throw new Error('ZYRO_KT_CHECKPOINT_SEED is mandatory in production (>=32 chars, distinct from JWT secrets).');
+  }
+  if (!ephemeralKtCheckpointSeed) {
+    ephemeralKtCheckpointSeed = crypto.randomBytes(32).toString('hex');
+    logger.warn(
+      'ZYRO_KT_CHECKPOINT_SEED is unset; generated an ephemeral CSPRNG KT checkpoint seed for this non-production process.',
+    );
+  }
+  return ephemeralKtCheckpointSeed;
 }
 
 export function assertSecurityConfig(env: NodeJS.ProcessEnv = process.env): void {

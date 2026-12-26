@@ -46,6 +46,7 @@ describe('Phase 1 Security Config Validation', () => {
     assert.ok(res.errors.some((e) => e.includes('distinct')));
     assert.ok(res.errors.some((e) => e.includes('wildcard')));
     assert.ok(res.errors.some((e) => e.includes('DEV_ALLOW_TEST_OTP')));
+    assert.ok(res.errors.some((e) => e.includes('ZYRO_KT_CHECKPOINT_SEED')));
   });
 
   it('accepts strong production configuration', () => {
@@ -54,6 +55,7 @@ describe('Phase 1 Security Config Validation', () => {
       JWT_ACCESS_SECRET: crypto.randomBytes(32).toString('hex'),
       JWT_REFRESH_SECRET: crypto.randomBytes(32).toString('hex'),
       MFA_ENCRYPTION_KEY: crypto.randomBytes(32).toString('hex'),
+      ZYRO_KT_CHECKPOINT_SEED: crypto.randomBytes(32).toString('hex'),
       CORS_ORIGINS: 'https://app.zyroconnect.in,https://admin.zyroconnect.in',
       DATABASE_URL: 'postgresql://zyro:strongpass@db.internal:5432/zyro',
       REDIS_URL: 'redis://redis.internal:6379',

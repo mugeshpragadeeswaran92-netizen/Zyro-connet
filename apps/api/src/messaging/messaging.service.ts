@@ -875,11 +875,13 @@ export class MessagingService {
       }
 
       if (conv.type === ConversationType.DIRECT) {
-        if (isMlsProto) {
-          throw new BadRequestException('MLS group protocol cannot be used on 1-to-1 DIRECT conversations.');
+        if (params.protocol && params.protocol !== DIRECT_E2EE_PROTOCOL && !isHybridDmProto && !isMlsProto) {
+          throw new BadRequestException(
+            `Direct conversations must use "${DIRECT_E2EE_PROTOCOL}", "${PQC_PROTOCOL_ID}", or "${MLS_PQC_CIPHER_SUITE}".`,
+          );
         }
-        if (params.protocol && params.protocol !== DIRECT_E2EE_PROTOCOL && !isHybridDmProto) {
-          throw new BadRequestException(`Direct conversations must use "${DIRECT_E2EE_PROTOCOL}" or "${PQC_PROTOCOL_ID}".`);
+        if (isMlsProto && (params.groupEpoch === undefined || params.groupEpoch === null || !Number.isInteger(params.groupEpoch))) {
+          throw new BadRequestException('2-party MLS direct messages must explicitly specify an integer groupEpoch.');
         }
       } else {
         if (effectiveProto !== GROUP_E2EE_PROTOCOL && !isPqProto) {
@@ -910,7 +912,7 @@ export class MessagingService {
         resolvedSenderFingerprint = senderPqc.hybridFingerprint;
 
         if (params.senderAuthSigB64) {
-          let recipientContext = conv.type === ConversationType.DIRECT ? '' : `group:${params.groupEpoch}`;
+          let recipientContext = isMlsProto ? `group:${params.groupEpoch}` : '';
           let kemOrMlsContext = isMlsProto ? `mls-epoch:${params.groupEpoch}` : '';
           if (!isMlsProto && params.keyWrapsJson) {
             try {
@@ -1026,7 +1028,7 @@ export class MessagingService {
 
       const lockedEpoch = lockedConv.groupEpoch;
       const lockedDisappearing = lockedConv.disappearingSeconds;
-      if (isPrivate && conv.type !== ConversationType.DIRECT) {
+      if (isPrivate && (conv.type !== ConversationType.DIRECT || protocol === MLS_PQC_CIPHER_SUITE)) {
         if (params.groupEpoch !== lockedEpoch) {
           throw new BadRequestException(
             `Group epoch mismatch: message specifies epoch ${params.groupEpoch}, but current active groupEpoch is ${lockedEpoch}. Rotate and re-encrypt.`,

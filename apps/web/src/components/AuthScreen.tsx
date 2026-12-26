@@ -130,7 +130,7 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
           <div>
             <div className="flex items-center gap-4 mb-8">
               <img
-                src="/zyro-logo.png"
+                src="/zyro-logo.webp"
                 alt="ZYRO Connect Logo"
                 className="w-20 h-20 rounded-2xl shadow-lg object-cover ring-1 ring-[#00A3FF]/30"
               />

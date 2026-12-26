@@ -1,5 +1,5 @@
-const CACHE_NAME = 'zyro-connect-shell-v1';
-const SHELL_ASSETS = ['/', '/manifest.json', '/zyro-logo.png', '/icons/icon-192.png'];
+const CACHE_NAME = 'zyro-connect-shell-v2';
+const SHELL_ASSETS = ['/', '/manifest.json', '/zyro-logo.webp', '/icons/icon-192.png'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(

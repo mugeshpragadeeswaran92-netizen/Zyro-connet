@@ -175,7 +175,7 @@ export default function AdminPortalPage() {
       <div className="min-h-screen flex items-center justify-center p-4 bg-[#040B1A]">
         <div className="w-full max-w-md p-8 rounded-3xl bg-[#081226] border border-[#183058] space-y-5 shadow-2xl">
           <div className="flex items-center gap-3">
-            <img src="/zyro-logo.png" alt="ZYRO" className="w-12 h-12 rounded-xl" />
+            <img src="/zyro-logo.webp" alt="ZYRO" className="w-12 h-12 rounded-xl" />
             <div>
               <h1 className="font-bold text-lg text-white">ZYRO Master Admin</h1>
               <p className="text-xs text-[#00D4FF]">MFA-Protected Operations Portal</p>
@@ -269,7 +269,7 @@ export default function AdminPortalPage() {
     <div className="min-h-screen bg-[#040B1A] text-[#F0F6FF] flex flex-col">
       <header className="px-6 py-4 border-b border-[#183058] bg-[#081226] flex items-center justify-between">
         <div className="flex items-center gap-3">
-          <img src="/zyro-logo.png" alt="ZYRO" className="w-9 h-9 rounded-xl" />
+          <img src="/zyro-logo.webp" alt="ZYRO" className="w-9 h-9 rounded-xl" />
           <div>
             <h1 className="font-bold text-sm">ZYRO Connect — Master Administration</h1>
             <p className="text-[11px] text-[#00D4FF]">MFA Verified • Live PostgreSQL & Redis Metrics • Zero E2EE Plaintext Access</p>

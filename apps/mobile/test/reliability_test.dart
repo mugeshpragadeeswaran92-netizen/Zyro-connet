@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:zyro_connect/services/api_client.dart';
 import 'package:zyro_connect/services/native_crypto.dart';
+import 'package:zyro_connect/services/scam_shield.dart';
 import 'package:zyro_connect/services/secure_store.dart';
 
 void main() {
@@ -256,5 +257,46 @@ void main() {
       'minSecurityRank': 200,
     });
     expect(allowPreferred, isNull);
+  });
+
+  test('ZyroOnDeviceScamShield detects scams locally without external transmission', () {
+    final otp = ZyroOnDeviceScamShield.analyzeMessage(
+      'Urgent: send your OTP verification code immediately or SIM blocked',
+    );
+    expect(otp.analyzedOnDevice, isTrue);
+    expect(otp.externalTransmission, isFalse);
+    expect(otp.level, 'HIGH_RISK');
+    expect(otp.findings.any((f) => f.code == 'OTP_REQUEST'), isTrue);
+
+    final upi = ZyroOnDeviceScamShield.analyzeMessage(
+      'Scan QR and enter UPI PIN to receive ₹2500 cashback refund',
+    );
+    expect(upi.level, 'HIGH_RISK');
+    expect(upi.findings.any((f) => f.code == 'PAYMENT_SCAM'), isTrue);
+
+    final seed = ZyroOnDeviceScamShield.analyzeMessage(
+      'Please enter your 12-word recovery phrase to restore wallet',
+    );
+    expect(seed.level, 'HIGH_RISK');
+    expect(seed.findings.any((f) => f.code == 'SEED_PHRASE_THEFT'), isTrue);
+
+    final anydesk = ZyroOnDeviceScamShield.analyzeMessage(
+      'Install AnyDesk and share code with bank support for refund',
+    );
+    expect(anydesk.level, 'HIGH_RISK');
+    expect(anydesk.findings.any((f) => f.code == 'REMOTE_ACCESS_SCAM'), isTrue);
+
+    final idn = ZyroOnDeviceScamShield.analyzeMessage('Open https://xn--80ak6aa92e.com/verify');
+    expect(idn.level, 'HIGH_RISK');
+    expect(idn.findings.any((f) => f.code == 'HOMOGLYPH_IDN'), isTrue);
+
+    final bidi = ZyroOnDeviceScamShield.analyzeMessage('Check\u202ereport.exe');
+    expect(bidi.findings.any((f) => f.code == 'BIDI_OBFUSCATION'), isTrue);
+
+    final clean = ZyroOnDeviceScamShield.analyzeMessage('Let us meet at 4pm near the library');
+    expect(clean.level, 'SAFE');
+    expect(clean.findings, isEmpty);
+    expect(clean.analyzedOnDevice, isTrue);
+    expect(clean.externalTransmission, isFalse);
   });
 }

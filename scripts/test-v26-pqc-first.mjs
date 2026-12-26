@@ -108,6 +108,8 @@ async function registerPqcIdentity(userSession, profile = 'HYBRID_PQ_REQUIRED') 
   return { xwing, mlKem, mlDsa, mlsBundle, fp, res: res.body };
 }
 
+const MOCK_RUN_SUFFIX = `${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+
 async function startMockGoogleServer() {
   const files = new Map();
   const server = http.createServer(async (reqIn, res) => {
@@ -129,7 +131,7 @@ async function startMockGoogleServer() {
       });
     }
     if (url.pathname === '/userinfo') {
-      return send(200, { sub: 'google-sub-v26', email: 'v26@example.gmail.test', email_verified: true });
+      return send(200, { sub: `google-sub-v26-${MOCK_RUN_SUFFIX}`, email: `v26-${MOCK_RUN_SUFFIX}@example.gmail.test`, email_verified: true });
     }
     if (url.pathname === '/upload/drive/v3/files' && reqIn.method === 'POST') {
       const meta = JSON.parse(buf.toString('utf8'));
@@ -433,7 +435,15 @@ async function run() {
         pqB.mlsBundle.publicPackageB64,
         pqC.mlsBundle.publicPackageB64,
       ]);
-      // Persist MLS Welcome + RatchetTree on server
+      // Persist MLS Welcome + RatchetTree on server (with ML-DSA-65 commit signature)
+      const mlsEpochHash = crypto
+        .createHash('sha384')
+        .update(JSON.stringify([addRes.commitB64 || '', addRes.welcomeB64 || '', addRes.ratchetTreeB64 || '']), 'utf8')
+        .digest('hex');
+      const mlsEpochAuthBytes = utf8(
+        JSON.stringify(['zyro-mls-epoch-v2.7', groupId, addRes.epoch, alice.deviceId, shared.MLS_PQC_CIPHER_SUITE, mlsEpochHash]),
+      );
+      const senderMlsSigB64 = b64(shared.signMlDsa65(mlsEpochAuthBytes, pqA.mlDsa.secretKey));
       const epCommit = await req(`/api/pqc/conversations/${groupId}/mls/epoch`, {
         method: 'POST',
         headers: authA,
@@ -442,7 +452,9 @@ async function run() {
           cipherSuite: shared.MLS_PQC_CIPHER_SUITE,
           commitB64: addRes.commitB64,
           welcomeB64: addRes.welcomeB64,
-          groupInfoB64: b64(utf8(addRes.ratchetTreeJson)),
+          groupInfoB64: addRes.ratchetTreeB64,
+          senderMlsSigB64,
+          actionType: 'ADD',
         }),
       });
       assert.equal(epCommit.ok, true, JSON.stringify(epCommit.body));
@@ -450,9 +462,8 @@ async function run() {
       // Bob & Charlie fetch server epoch state & join
       const epochs = (await req(`/api/pqc/conversations/${groupId}/mls/epochs`, { headers: authB })).body;
       assert.ok(epochs.length >= 1);
-      const rTreeJson = Buffer.from(epochs[0].groupInfoB64, 'base64').toString('utf8');
-      let bobState = (await shared.joinMlsGroupFromWelcome({ welcomeB64: epochs[0].welcomeB64, ratchetTreeJson: rTreeJson, memberBundle: pqB.mlsBundle })).stateJson;
-      const charlieState = (await shared.joinMlsGroupFromWelcome({ welcomeB64: epochs[0].welcomeB64, ratchetTreeJson: rTreeJson, memberBundle: pqC.mlsBundle })).stateJson;
+      let bobState = (await shared.joinMlsGroupFromWelcome({ welcomeB64: epochs[0].welcomeB64, ratchetTreeB64: epochs[0].groupInfoB64, memberBundle: pqB.mlsBundle })).stateJson;
+      const charlieState = (await shared.joinMlsGroupFromWelcome({ welcomeB64: epochs[0].welcomeB64, ratchetTreeB64: epochs[0].groupInfoB64, memberBundle: pqC.mlsBundle })).stateJson;
 
       let aliceState = addRes.newStateJson;
       const mlsCid = crypto.randomUUID();

@@ -1197,5 +1197,16 @@ model MlsGroupEpochState {
   @@index([conversationId, epoch])
 }
 
+model DriveManifestVerificationReport {
+  id                     String   @id @default(uuid())
+  fileRecordId           String
+  reporterUserId         String
+  reportedFinalTagSha384 String
+  status                 String   // VERIFIED | MISMATCH
+  createdAt              DateTime @default(now())
+  updatedAt              DateTime @updatedAt
 
+  @@unique([fileRecordId, reporterUserId])
+  @@index([fileRecordId, status])
+}
 

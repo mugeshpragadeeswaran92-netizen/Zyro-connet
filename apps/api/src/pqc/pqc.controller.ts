@@ -83,6 +83,7 @@ export class PqcController {
       welcomeB64?: string;
       groupInfoB64?: string;
       senderMlsSigB64?: string;
+      actionType?: 'ADD' | 'REMOVE' | 'UPDATE';
     },
   ) {
     return this.pqc.commitMlsEpoch({

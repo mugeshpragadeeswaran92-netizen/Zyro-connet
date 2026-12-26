@@ -141,6 +141,11 @@ async function run() {
     assert.equal(r.ok, true, JSON.stringify(r.body));
     assert.equal(r.body.identity.hybridFingerprint, idA1.fp);
 
+    const migSigB = await crypto.webcrypto.subtle.sign(
+      { name: 'ECDSA', hash: 'SHA-256' },
+      bob.ecdsaPriv,
+      Buffer.from(`zyro-pqc-migrate:${bob.deviceId}:${idB1.fp}`, 'utf8'),
+    );
     const rb = await req('/api/pqc/device-identity', {
       method: 'POST',
       headers: authB,
@@ -149,9 +154,10 @@ async function run() {
         mlKem768PublicKeyB64: b64(idB1.mlKem.publicKey),
         mlDsa65PublicKeyB64: b64(idB1.mlDsa.publicKey),
         mlDsaSigB64: b64(idB1.selfSig),
+        ecdsaMigrationSigB64: b64(migSigB),
       }),
     });
-    assert.equal(rb.ok, true);
+    assert.equal(rb.ok, true, JSON.stringify(rb.body));
   });
 
   await check('Silent key substitution blocked (403); signed ML-DSA-65 rotation succeeds & KT chain verifies', async () => {
